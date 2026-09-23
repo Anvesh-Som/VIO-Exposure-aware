@@ -51,6 +51,9 @@ public:
   /// UV normalized coordinates that this feature has been seen from (mapped by camera ID)
   std::unordered_map<size_t, std::vector<Eigen::VectorXf>> uvs_norm;
 
+  /// Pixel-space measurement covariance, aligned with timestamps/uvs. Zero means use the updater's configured isotropic noise.
+  std::unordered_map<size_t, std::vector<Eigen::Matrix2d>> uv_covariances;
+
   /// Timestamps of each UV measurement (mapped by camera ID)
   std::unordered_map<size_t, std::vector<double>> timestamps;
 

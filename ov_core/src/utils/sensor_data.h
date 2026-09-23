@@ -66,6 +66,17 @@ struct CameraData {
   /// Tracking masks for each camera we have
   std::vector<cv::Mat> masks;
 
+  /// Exposure duration in seconds (zero disables exposure-aware refinement).
+  double exposure_seconds = 0.0;
+
+  /// Gyro samples in IMU time, covering the reference frame and this exposure.
+  std::vector<ImuData> exposure_imu;
+
+  /// t_imu = t_camera + cam_to_imu_offset.
+  double cam_to_imu_offset = 0.0;
+  Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
+  Eigen::Matrix3d R_ItoC = Eigen::Matrix3d::Identity();
+
   /// Sort function to allow for using of STL containers
   bool operator<(const CameraData &other) const {
     if (timestamp == other.timestamp) {

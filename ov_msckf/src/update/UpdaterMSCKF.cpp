@@ -202,13 +202,38 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     // Get the Jacobian for this feature
     UpdaterHelper::get_feature_jacobian_full(state, feat, H_f, H_x, res, Hx_order);
 
+    // Each pair of rows describes one raw pixel observation. Whiten BEFORE
+    // eliminating the landmark: the existing nullspace/compression routines
+    // assume isotropic noise and do not carry a general covariance matrix.
+    int row = 0;
+    for (const auto &pair : feat.timestamps) {
+      const auto cov_it = (*it2)->uv_covariances.find(pair.first);
+      for (size_t k = 0; k < pair.second.size(); ++k, row += 2) {
+        Eigen::Matrix2d cov = _options.sigma_pix_sq * Eigen::Matrix2d::Identity();
+        if (cov_it != (*it2)->uv_covariances.end() && k < cov_it->second.size() &&
+            cov_it->second[k].allFinite() && cov_it->second[k].diagonal().minCoeff() > 0.0) {
+          cov = cov_it->second[k];
+        }
+        const Eigen::LLT<Eigen::Matrix2d> llt(cov);
+        if (llt.info() != Eigen::Success) {
+          cov = _options.sigma_pix_sq * Eigen::Matrix2d::Identity();
+        }
+        const Eigen::Matrix2d L = cov.llt().matrixL();
+        const Eigen::Matrix2d W = L.triangularView<Eigen::Lower>().solve(Eigen::Matrix2d::Identity());
+        res.segment<2>(row) = (W * res.segment<2>(row)).eval();
+        H_f.middleRows(row, 2) = (W * H_f.middleRows(row, 2)).eval();
+        H_x.middleRows(row, 2) = (W * H_x.middleRows(row, 2)).eval();
+      }
+    }
+    assert(row == res.rows());
+
     // Nullspace project
     UpdaterHelper::nullspace_project_inplace(H_f, H_x, res);
 
     /// Chi2 distance check
     Eigen::MatrixXd P_marg = StateHelper::get_marginal_covariance(state, Hx_order);
     Eigen::MatrixXd S = H_x * P_marg * H_x.transpose();
-    S.diagonal() += _options.sigma_pix_sq * Eigen::VectorXd::Ones(S.rows());
+    S.diagonal().array() += 1.0;
     double chi2 = res.dot(S.llt().solve(res));
 
     // Get our threshold (we precompute up to 500 but handle the case that it is more)
@@ -278,8 +303,8 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   }
   rT4 = boost::posix_time::microsec_clock::local_time();
 
-  // Our noise is isotropic, so make it here after our compression
-  Eigen::MatrixXd R_big = _options.sigma_pix_sq * Eigen::MatrixXd::Identity(res_big.rows(), res_big.rows());
+  // Whitening makes the noise identity even after orthogonal compression.
+  Eigen::MatrixXd R_big = Eigen::MatrixXd::Identity(res_big.rows(), res_big.rows());
 
   // 6. With all good features update the state
   StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);

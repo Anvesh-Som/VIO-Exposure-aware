@@ -31,6 +31,9 @@
 #include "utils/print.h"
 #include "utils/sensor_data.h"
 
+#include <cmath>
+#include <stdexcept>
+
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_msckf;
@@ -164,6 +167,32 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
 
   // We need a valid parser
   assert(parser != nullptr);
+
+  // Image messages do not carry exposure duration. The CSV keeps the exact
+  // integer nanosecond header stamps across ROS1 -> ROS2 bag conversion.
+  if (!_node->has_parameter("exposure_csv"))
+    _node->declare_parameter<std::string>("exposure_csv", "");
+  const std::string exposure_csv = _node->get_parameter("exposure_csv").as_string();
+  if (!exposure_csv.empty()) {
+    std::ifstream file(exposure_csv);
+    if (!file)
+      throw std::runtime_error("Cannot open exposure_csv: " + exposure_csv);
+    std::string line;
+    while (std::getline(file, line)) {
+      if (line.empty() || line[0] == '#' || line.find("timestamp_ns") == 0)
+        continue;
+      const auto comma = line.find(',');
+      if (comma == std::string::npos)
+        throw std::runtime_error("Malformed exposure CSV row: " + line);
+      const int64_t stamp = std::stoll(line.substr(0, comma));
+      const double duration = std::stod(line.substr(comma + 1)) * 1e-9;
+      if (!std::isfinite(duration) || duration <= 0.0 || duration > 0.05)
+        throw std::runtime_error("Invalid exposure duration in CSV: " + line);
+      if (!exposure_seconds_by_stamp.emplace(stamp, duration).second)
+        throw std::runtime_error("Duplicate timestamp in exposure CSV: " + line);
+    }
+    PRINT_INFO("[EXPOSURE]: loaded %zu durations from %s\n", exposure_seconds_by_stamp.size(), exposure_csv.c_str());
+  }
 
   // Create imu subscriber (handle legacy ros param info)
   std::string topic_imu;
@@ -443,6 +472,13 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
   message.wm << msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z;
   message.am << msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z;
 
+  if (!exposure_seconds_by_stamp.empty()) {
+    std::lock_guard<std::mutex> lck(camera_queue_mtx);
+    exposure_imu_buffer.push_back(message);
+    while (exposure_imu_buffer.size() > 2 && exposure_imu_buffer.at(1).timestamp < message.timestamp - 1.0)
+      exposure_imu_buffer.pop_front();
+  }
+
   // send it to our VIO system
   _app->feed_measurement_imu(message);
   visualize_odometry(message.timestamp);
@@ -472,9 +508,18 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
       // Loop through our queue and see if we are able to process any of our camera measurements
       // We are able to process if we have at least one IMU measurement greater than the camera time
       double timestamp_imu_inC = message.timestamp - _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
-      while (!camera_queue.empty() && camera_queue.at(0).timestamp < timestamp_imu_inC) {
+      while (!camera_queue.empty() &&
+             camera_queue.at(0).timestamp + 0.5 * camera_queue.at(0).exposure_seconds < timestamp_imu_inC) {
         auto rT0_1 = boost::posix_time::microsec_clock::local_time();
         double update_dt = 100.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
+        if (camera_queue.front().exposure_seconds > 0.0 && exposure_imu_buffer.size() >= 2) {
+          auto &camera = camera_queue.front();
+          camera.exposure_imu.assign(exposure_imu_buffer.begin(), exposure_imu_buffer.end());
+          const auto state = _app->get_state();
+          camera.cam_to_imu_offset = state->_calib_dt_CAMtoIMU->value()(0);
+          camera.gyro_bias = state->_imu->bias_g();
+          camera.R_ItoC = state->_calib_IMUtoCAM.at(camera.sensor_ids.at(0))->Rot();
+        }
         _app->feed_measurement_camera(camera_queue.at(0));
         visualize();
         camera_queue.pop_front();
@@ -517,6 +562,14 @@ void ROS2Visualizer::callback_monocular(const sensor_msgs::msg::Image::SharedPtr
   // Create the measurement
   ov_core::CameraData message;
   message.timestamp = cv_ptr->header.stamp.sec + cv_ptr->header.stamp.nanosec * 1e-9;
+  const int64_t image_stamp_ns = static_cast<int64_t>(cv_ptr->header.stamp.sec) * 1000000000LL + cv_ptr->header.stamp.nanosec;
+  const auto duration = exposure_seconds_by_stamp.find(image_stamp_ns);
+  if (duration != exposure_seconds_by_stamp.end()) {
+    message.exposure_seconds = duration->second;
+    ++exposure_frames_matched;
+  }
+  if (!exposure_seconds_by_stamp.empty() && ++exposure_frames_seen == 50 && exposure_frames_matched == 0)
+    PRINT_WARNING("[EXPOSURE]: no image stamps matched the first 50 CSV lookups; check the original image.header.stamp\n");
   message.sensor_ids.push_back(cam_id0);
   message.images.push_back(cv_ptr->image.clone());
 

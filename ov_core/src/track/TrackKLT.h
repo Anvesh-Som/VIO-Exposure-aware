@@ -23,6 +23,7 @@
 #define OV_CORE_TRACK_KLT_H
 
 #include "TrackBase.h"
+#include "ExposurePatch.h"
 
 namespace ov_core {
 
@@ -147,6 +148,12 @@ protected:
   std::map<size_t, std::vector<cv::Mat>> img_pyramid_last;
   std::map<size_t, cv::Mat> img_curr;
   std::map<size_t, std::vector<cv::Mat>> img_pyramid_curr;
+
+  // Sharp appearance templates for the rotation-only monocular exposure model.
+  std::map<size_t, std::unordered_map<size_t, ExposurePatch::Reference>> sharp_references;
+  std::map<size_t, cv::Mat1f> raw_last;
+  std::map<size_t, double> last_timestamp;
+  std::map<size_t, double> last_exposure_seconds;
 };
 
 } // namespace ov_core

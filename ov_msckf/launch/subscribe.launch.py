@@ -8,6 +8,7 @@ import os
 import sys
 
 launch_args = [
+    DeclareLaunchArgument(name="exposure_csv", default_value="", description="CSV of timestamp_ns,exposure_ns for exposure-aware mono tracking"),
     DeclareLaunchArgument(name="namespace", default_value="ov_msckf", description="namespace"),
     DeclareLaunchArgument(
         name="ov_enable", default_value="true", description="enable OpenVINS node"
@@ -86,6 +87,7 @@ def launch_setup(context):
             {"max_cameras": LaunchConfiguration("max_cameras")},
             {"save_total_state": LaunchConfiguration("save_total_state")},
             {"config_path": config_path},
+            {"exposure_csv": LaunchConfiguration("exposure_csv")},
         ],
     )
 

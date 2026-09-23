@@ -46,6 +46,8 @@
 #include <tf2_ros/transform_broadcaster.h>
 
 #include <atomic>
+#include <cstdint>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -54,6 +56,7 @@
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/filesystem.hpp>
 #include <cv_bridge/cv_bridge.h>
+#include "utils/sensor_data.h"
 
 namespace ov_core {
 class YamlParser;
@@ -187,6 +190,11 @@ protected:
   /// a nice feature to have for general robustness to bad camera drivers.
   std::deque<ov_core::CameraData> camera_queue;
   std::mutex camera_queue_mtx;
+
+  /// A timestamp-keyed sidecar avoids losing exposure metadata when converting ROS bags.
+  std::map<int64_t, double> exposure_seconds_by_stamp;
+  std::deque<ov_core::ImuData> exposure_imu_buffer;
+  std::atomic<size_t> exposure_frames_seen{0}, exposure_frames_matched{0};
 
   // Last camera message timestamps we have received (mapped by cam id)
   std::map<int, double> camera_last_timestamp;

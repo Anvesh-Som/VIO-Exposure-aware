@@ -20,6 +20,7 @@
  */
 
 #include "TrackKLT.h"
+#include "ExposurePatch.h"
 
 #include "Grider_FAST.h"
 #include "Grider_GRID.h"
@@ -103,6 +104,10 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   cv::Mat img = img_curr.at(cam_id);
   std::vector<cv::Mat> imgpyr = img_pyramid_curr.at(cam_id);
   cv::Mat mask = message.masks.at(msg_id);
+  cv::Mat1f raw_image;
+  if (message.exposure_seconds > 0.0)
+    message.images.at(msg_id).convertTo(raw_image, CV_32F);
+  auto &references = sharp_references[cam_id];
   rT2 = boost::posix_time::microsec_clock::local_time();
 
   // If we didn't have any successful tracks last time, just extract this time
@@ -119,6 +124,23 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     img_mask_last[cam_id] = mask;
     pts_last[cam_id] = good_left;
     ids_last[cam_id] = good_ids_left;
+    if (!raw_image.empty()) {
+      for (size_t i = 0; i < good_left.size(); ++i) {
+        const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), good_left[i].pt,
+                                                          message.timestamp, message.exposure_seconds);
+        if (blur >= 0.0 && blur < 0.75) {
+          ExposurePatch::Reference candidate;
+          if (ExposurePatch::make_reference(raw_image, good_left[i].pt, message.timestamp, candidate))
+            references[good_ids_left[i]] = std::move(candidate);
+        }
+      }
+      raw_last[cam_id] = raw_image;
+      last_timestamp[cam_id] = message.timestamp;
+      last_exposure_seconds[cam_id] = message.exposure_seconds;
+    } else {
+      raw_last.erase(cam_id);
+      last_timestamp.erase(cam_id);
+    }
     return;
   }
 
@@ -128,6 +150,21 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   auto pts_left_old = pts_last[cam_id];
   auto ids_left_old = ids_last[cam_id];
   perform_detection_monocular(img_pyramid_last[cam_id], img_mask_last[cam_id], pts_left_old, ids_left_old);
+  // Detection may have added points in the previous image. Give them a sharp
+  // template before tracking them into this frame.
+  if (!raw_image.empty() && !raw_last[cam_id].empty() && last_timestamp.count(cam_id)) {
+    for (size_t i = 0; i < pts_left_old.size(); ++i) {
+      if (references.count(ids_left_old[i]))
+        continue;
+      const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), pts_left_old[i].pt,
+                                                        last_timestamp[cam_id], last_exposure_seconds[cam_id]);
+      if (blur >= 0.0 && blur < 0.75) {
+        ExposurePatch::Reference candidate;
+        if (ExposurePatch::make_reference(raw_last[cam_id], pts_left_old[i].pt, last_timestamp[cam_id], candidate))
+          references[ids_left_old[i]] = std::move(candidate);
+      }
+    }
+  }
   rT3 = boost::posix_time::microsec_clock::local_time();
 
   // Our return success masks, and predicted new features
@@ -147,6 +184,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     img_mask_last[cam_id] = mask;
     pts_last[cam_id].clear();
     ids_last[cam_id].clear();
+    references.clear();
     PRINT_ERROR(RED "[KLT-EXTRACTOR]: Failed to get enough points to do RANSAC, resetting.....\n" RESET);
     return;
   }
@@ -173,9 +211,53 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   }
 
   // Update our feature database, with theses new observations
+  size_t exposure_candidates = 0, exposure_refined = 0;
   for (size_t i = 0; i < good_left.size(); i++) {
+    Eigen::Matrix2d covariance = Eigen::Matrix2d::Zero(); // default OpenVINS noise
+    if (!raw_image.empty()) {
+      const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), good_left[i].pt,
+                                                        message.timestamp, message.exposure_seconds);
+      if (blur >= 0.75) {
+        const double variance = std::min(25.0, std::max(4.0, 0.25 * blur * blur));
+        covariance = variance * Eigen::Matrix2d::Identity();
+      }
+      if (blur >= 0.75 && references.count(good_ids_left[i]) && !references.at(good_ids_left[i]).pixels.empty()) {
+        ++exposure_candidates;
+        // On fit failure, retain KLT's location with conservatively inflated
+        // noise. A poor patch match must never become a confident observation.
+        if (ExposurePatch::refine(raw_image, *camera_calib.at(cam_id), message, references.at(good_ids_left[i]),
+                                  good_left[i].pt, covariance))
+          ++exposure_refined;
+      }
+      if (blur >= 0.0 && blur < 0.75) {
+        ExposurePatch::Reference candidate;
+        if (ExposurePatch::make_reference(raw_image, good_left[i].pt, message.timestamp, candidate))
+          references[good_ids_left[i]] = std::move(candidate);
+      }
+    }
     cv::Point2f npt_l = camera_calib.at(cam_id)->undistort_cv(good_left.at(i).pt);
-    database->update_feature(good_ids_left.at(i), message.timestamp, cam_id, good_left.at(i).pt.x, good_left.at(i).pt.y, npt_l.x, npt_l.y);
+    database->update_feature(good_ids_left.at(i), message.timestamp, cam_id, good_left.at(i).pt.x, good_left.at(i).pt.y, npt_l.x,
+                             npt_l.y, covariance);
+  }
+  if (message.exposure_seconds > 0.0)
+    PRINT_DEBUG("[EXPOSURE]: cam%zu at %.6f: %zu candidates, %zu refined, %zu KLT observations\n", cam_id,
+                message.timestamp, exposure_candidates, exposure_refined, good_left.size());
+
+  // Ref/ID lifetime must follow the track lifetime, including failed RANSAC.
+  std::unordered_map<size_t, ExposurePatch::Reference> surviving;
+  for (const size_t id : good_ids_left) {
+    auto it = references.find(id);
+    if (it != references.end() && !it->second.pixels.empty())
+      surviving.emplace(id, std::move(it->second));
+  }
+  references = std::move(surviving);
+  if (!raw_image.empty()) {
+    raw_last[cam_id] = raw_image;
+    last_timestamp[cam_id] = message.timestamp;
+    last_exposure_seconds[cam_id] = message.exposure_seconds;
+  } else {
+    raw_last.erase(cam_id);
+    last_timestamp.erase(cam_id);
   }
 
   // Move forward in time
