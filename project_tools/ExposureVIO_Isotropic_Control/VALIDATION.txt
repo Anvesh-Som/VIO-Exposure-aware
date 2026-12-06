@@ -1,0 +1,48 @@
+Step 1 isotropic-control validation
+
+Available source:
+  Based on asked.zip plus the installed exposure diagnostic patch.
+  The original project checkout, launcher, input/output files, initialization,
+  calibration, and ROS callback code were not modified in this workspace.
+
+Patch checks in an isolated source copy:
+  Exact source hashes and git apply --check: PASS.
+  Install / reverse / reinstall: PASS.
+
+Native C++ functional test (C++14, OpenCV 4.10, Eigen, ROS_AVAILABLE=0):
+  Compiled and linked the actual TrackKLT, TrackBase, ExposurePatch,
+  FeatureDatabase, Feature, and logging code with a deterministic synthetic
+  image sequence. This is a control-wiring test, not an accuracy benchmark.
+  Baseline and isotropic: 1,212 recorded observations each.
+  Feature IDs, timestamps, and coordinates: exactly equal between modes.
+  Maximum coordinate difference: 0 pixels.
+  Baseline covariance: zero sentinel for configured baseline noise throughout.
+  Isotropic: 1,037 observations weighted; 175 use baseline noise.
+  All adapted matrices have equal diagonal entries and zero off-diagonal terms.
+  Weighted variance in this synthetic test: 5.06303 to 11.52604 pixel squared.
+  Debug export confirms zero patch-fitting attempts and no stored references
+  in both controls, with explicit control_baseline/control_isotropic categories.
+  Unset environment selector and explicit full mode produce identical outputs.
+
+Runner checks using a mock ROS executable:
+  Both modes pass the exposure CSV.
+  Both modes set the intended process-local mode.
+  Diagnostic recording is disabled in both modes.
+  State file destinations point to the separate run directories.
+  Existing output directory is refused.
+
+Comparison-script checks using synthetic trajectories/logs:
+  Exact shared timestamp selection: PASS.
+  Rigid rotation/translation recovered without scale fit: PASS.
+  Added trajectory error remains nonzero after alignment: PASS.
+  Logged initialization match check: PASS.
+  Mismatched input configurations are rejected: PASS.
+  Python byte compilation and shell syntax checks: PASS.
+
+Not performed here:
+  Full ROS 2 Galactic colcon build and rosbag playback.
+  TUM-VIE accuracy/performance comparison of these new controls.
+  Statistical evidence that scalar noise inflation improves VIO.
+
+No covariance recalibration, floor change, new reference policy, detector,
+association model, or other exposure technique is included in this step.

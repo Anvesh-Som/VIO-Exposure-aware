@@ -1,0 +1,6 @@
+{
+  "ov_core/src/track/ExposurePatch.h": "a98a8e8faa13b630d5b423f3b39dc4f390dde71f4e595009b003c2327c8b24d6",
+  "ov_core/src/track/ExposurePatch.cpp": "b0c8a6cf06ea718064d7e2041bb48dda33a066e9f61038da3e23d5207231f898",
+  "ov_core/src/track/TrackKLT.cpp": "b100fef7b99b153142059a8517aa25edc2ed3099b67b5eabcdcdb0a722b29568",
+  "ov_msckf/src/update/UpdaterMSCKF.cpp": "e535974d7df849926f8d37096b278e0647f7098af39fe5112977620b82f17b3e"
+}

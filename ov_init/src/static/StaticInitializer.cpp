@@ -35,16 +35,22 @@ using namespace ov_type;
 using namespace ov_init;
 
 bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covariance, std::vector<std::shared_ptr<Type>> &order,
-                                   std::shared_ptr<IMU> t_imu, bool wait_for_jerk) {
+                                   std::shared_ptr<IMU> t_imu, bool wait_for_jerk, double camera_timestamp) {
 
   // Return if we don't have any measurements
   if (imu_data->size() < 2) {
     return false;
   }
 
-  // Newest and oldest imu timestamp
-  double newesttime = imu_data->at(imu_data->size() - 1).timestamp;
+  // Select the same time interval as the image disparity test. ROS can deliver
+  // newer IMU readings before an older queued image. Those future readings
+  // must not change which motion interval is classified as stationary.
+  const double latest_imu_time = imu_data->back().timestamp;
+  const double newesttime = camera_timestamp >= 0.0 ? camera_timestamp + params.calib_camimu_dt : latest_imu_time;
   double oldesttime = imu_data->at(0).timestamp;
+  if (latest_imu_time < newesttime) {
+    return false;
+  }
 
   // Return if we don't have enough for two windows
   if (newesttime - oldesttime < params.init_window_time) {
@@ -68,6 +74,9 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
     PRINT_INFO(YELLOW "[init-s]: unable to select window of IMU readings, not enough readings\n" RESET);
     return false;
   }
+
+  PRINT_DEBUG("[init-s]: window end %.6f IMU seconds; received lookahead %.2f ms\n", newesttime,
+              1000.0 * (latest_imu_time - newesttime));
 
   // Calculate the sample variance for the newest window from 1 to 0
   Eigen::Vector3d a_avg_1to0 = Eigen::Vector3d::Zero();
@@ -131,7 +140,9 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
   Eigen::Vector3d ba = a_avg_2to1 - quat_2_Rot(q_GtoI) * gravity_inG;
 
   // Set our state variables
-  timestamp = window_2to1.at(window_2to1.size() - 1).timestamp;
+  // VioManager stores state and clone timestamps in the camera clock.
+  timestamp = window_2to1.at(window_2to1.size() - 1).timestamp -
+              (camera_timestamp >= 0.0 ? params.calib_camimu_dt : 0.0);
   Eigen::VectorXd imu_state = Eigen::VectorXd::Zero(16);
   imu_state.block(0, 0, 4, 1) = q_GtoI;
   imu_state.block(10, 0, 3, 1) = bg;

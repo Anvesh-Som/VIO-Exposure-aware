@@ -83,6 +83,15 @@ int main(int argc, char **argv) {
   VioManagerOptions params;
   params.print_and_load(parser);
   params.use_multi_threading_subs = true;
+#if ROS_AVAILABLE == 2
+  bool serial_processing = false;
+  if (node->has_parameter("serial_processing"))
+    node->get_parameter("serial_processing", serial_processing);
+  if (serial_processing) {
+    params.use_multi_threading_subs = false;
+    params.use_multi_threading_pubs = false;
+  }
+#endif
   sys = std::make_shared<VioManager>(params);
 #if ROS_AVAILABLE == 1
   viz = std::make_shared<ROS1Visualizer>(nh, sys);
@@ -107,9 +116,13 @@ int main(int argc, char **argv) {
   ros::waitForShutdown();
 #elif ROS_AVAILABLE == 2
   // rclcpp::spin(node);
-  rclcpp::executors::MultiThreadedExecutor executor;
-  executor.add_node(node);
-  executor.spin();
+  if (serial_processing) {
+    rclcpp::spin(node);
+  } else {
+    rclcpp::executors::MultiThreadedExecutor executor;
+    executor.add_node(node);
+    executor.spin();
+  }
 #endif
 
   // Final visualization

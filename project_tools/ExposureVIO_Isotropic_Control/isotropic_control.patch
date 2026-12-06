@@ -1,0 +1,167 @@
+--- a/ov_core/src/track/TrackKLT.cpp
++++ b/ov_core/src/track/TrackKLT.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include "TrackKLT.h"
+ #include "ExposurePatch.h"
++#include "ExposureControl.h"
+ #include "ExposureDebug.h"
+ 
+ #include "Grider_FAST.h"
+@@ -96,6 +97,8 @@
+ }
+ 
+ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
++  const auto control_mode = ExposureControl::mode();
++  const bool patch_processing = control_mode == ExposureControl::Mode::Full;
+ 
+   // Lock this data feed for this camera
+   size_t cam_id = message.sensor_ids.at(msg_id);
+@@ -125,7 +128,7 @@
+     img_mask_last[cam_id] = mask;
+     pts_last[cam_id] = good_left;
+     ids_last[cam_id] = good_ids_left;
+-    if (!raw_image.empty()) {
++    if (patch_processing && !raw_image.empty()) {
+       for (size_t i = 0; i < good_left.size(); ++i) {
+         const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), good_left[i].pt,
+                                                           message.timestamp, message.exposure_seconds);
+@@ -153,7 +156,7 @@
+   perform_detection_monocular(img_pyramid_last[cam_id], img_mask_last[cam_id], pts_left_old, ids_left_old);
+   // Detection may have added points in the previous image. Give them a sharp
+   // template before tracking them into this frame.
+-  if (!raw_image.empty() && !raw_last[cam_id].empty() && last_timestamp.count(cam_id)) {
++  if (patch_processing && !raw_image.empty() && !raw_last[cam_id].empty() && last_timestamp.count(cam_id)) {
+     for (size_t i = 0; i < pts_left_old.size(); ++i) {
+       if (references.count(ids_left_old[i]))
+         continue;
+@@ -217,7 +220,7 @@
+   const bool debug_frame = debug_enabled && debug_writer.frame(cam_id, message.timestamp);
+   std::set<std::string> debug_categories;
+   ExposurePatch::Diagnostics debug;
+-  size_t exposure_candidates = 0, exposure_refined = 0;
++  size_t exposure_candidates = 0, exposure_refined = 0, control_weighted = 0;
+   for (size_t i = 0; i < good_left.size(); i++) {
+     const cv::Point2f debug_before = good_left[i].pt;
+     if (debug_enabled) debug = ExposurePatch::Diagnostics();
+@@ -228,11 +231,9 @@
+       const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), good_left[i].pt,
+                                                         message.timestamp, message.exposure_seconds);
+       debug_blur = blur;
+-      if (blur >= 0.75) {
+-        const double variance = std::min(25.0, std::max(4.0, 0.25 * blur * blur));
+-        covariance = variance * Eigen::Matrix2d::Identity();
+-      }
+-      if (blur >= 0.75 && references.count(good_ids_left[i]) && !references.at(good_ids_left[i]).pixels.empty()) {
++      covariance = ExposureControl::fallback_covariance(control_mode, blur);
++      if (covariance(0, 0) > 0.0) ++control_weighted;
++      if (patch_processing && blur >= 0.75 && references.count(good_ids_left[i]) && !references.at(good_ids_left[i]).pixels.empty()) {
+         ++exposure_candidates;
+         // On fit failure, retain KLT's location with conservatively inflated
+         // noise. A poor patch match must never become a confident observation.
+@@ -241,7 +242,7 @@
+                                   good_left[i].pt, covariance, debug_enabled ? &debug : nullptr);
+         if (debug_success) ++exposure_refined;
+       }
+-      if (blur >= 0.0 && blur < 0.75) {
++      if (patch_processing && blur >= 0.0 && blur < 0.75) {
+         ExposurePatch::Reference candidate;
+         if (ExposurePatch::make_reference(raw_image, good_left[i].pt, message.timestamp, candidate))
+           references[good_ids_left[i]] = std::move(candidate);
+@@ -252,7 +253,8 @@
+       const ExposurePatch::Reference *ref = ref_it == references.end() ? nullptr : &ref_it->second;
+       debug_writer.observation(message, cam_id, good_ids_left[i], raw_image, *camera_calib.at(cam_id),
+                                debug_before, good_left[i].pt, debug_blur, covariance, ref,
+-                               debug_attempted, debug_success, debug, debug_frame, debug_categories);
++                               debug_attempted, debug_success, debug, debug_frame, debug_categories,
++                               patch_processing ? nullptr : ExposureControl::name(control_mode));
+     }
+     cv::Point2f npt_l = camera_calib.at(cam_id)->undistort_cv(good_left.at(i).pt);
+     database->update_feature(good_ids_left.at(i), message.timestamp, cam_id, good_left.at(i).pt.x, good_left.at(i).pt.y, npt_l.x,
+@@ -262,6 +264,10 @@
+     PRINT_DEBUG("[EXPOSURE]: cam%zu at %.6f: %zu candidates, %zu refined, %zu KLT observations\n", cam_id,
+                 message.timestamp, exposure_candidates, exposure_refined, good_left.size());
+ 
++  if (!patch_processing && message.exposure_seconds > 0.0)
++    PRINT_DEBUG("[CONTROL FRAME]: mode=%s t=%.9f observations=%zu weighted=%zu refined=0\n",
++                ExposureControl::name(control_mode), message.timestamp, good_left.size(), control_weighted);
++
+   // Ref/ID lifetime must follow the track lifetime, including failed RANSAC.
+   std::unordered_map<size_t, ExposurePatch::Reference> surviving;
+   for (const size_t id : good_ids_left) {
+@@ -270,7 +276,7 @@
+       surviving.emplace(id, std::move(it->second));
+   }
+   references = std::move(surviving);
+-  if (!raw_image.empty()) {
++  if (patch_processing && !raw_image.empty()) {
+     raw_last[cam_id] = raw_image;
+     last_timestamp[cam_id] = message.timestamp;
+     last_exposure_seconds[cam_id] = message.exposure_seconds;
+--- a/ov_core/src/track/ExposureDebug.h
++++ b/ov_core/src/track/ExposureDebug.h
+@@ -43,7 +43,7 @@
+                    CamBase &camera, cv::Point2f before, cv::Point2f after, double blur,
+                    const Eigen::Matrix2d &cov, const ExposurePatch::Reference *reference,
+                    bool attempted, bool success, const ExposurePatch::Diagnostics &d,
+-                   bool selected_frame, std::set<std::string> &categories) {
++                   bool selected_frame, std::set<std::string> &categories, const char *control_category = nullptr) {
+     if (!active) return;
+     std::lock_guard<std::mutex> guard(mutex);
+     std::string category;
+@@ -57,6 +57,7 @@
+     else if (blur < 0) category = "imu_or_projection_unavailable";
+     else category = "sharp_default_noise";
+ 
++    if (control_category) category = std::string("control_") + control_category;
+     std::string snapshot;
+     // First feature in each category, in every Nth frame. No manual aesthetic
+     // selection. CSV still records ALL surviving KLT observations.
+--- /dev/null
++++ b/ov_core/src/track/ExposureControl.h
+@@ -0,0 +1,45 @@
++// First controlled experiment for the exposure MVP. GPL-3.0-or-later.
++#ifndef OV_CORE_EXPOSURE_CONTROL_H
++#define OV_CORE_EXPOSURE_CONTROL_H
++#include <Eigen/Core>
++#include <algorithm>
++#include <cstdlib>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++
++namespace ov_core {
++class ExposureControl {
++public:
++  enum class Mode { Full, Baseline, Isotropic };
++
++  static const char *name(Mode mode) {
++    return mode == Mode::Baseline ? "baseline" : mode == Mode::Isotropic ? "isotropic" : "full";
++  }
++
++  static Mode mode() {
++    static const Mode selected = [] {
++      const char *value = std::getenv("OV_EXPOSURE_CONTROL");
++      const std::string text = value ? value : "full";
++      Mode result;
++      if (text == "full") result = Mode::Full;
++      else if (text == "baseline") result = Mode::Baseline;
++      else if (text == "isotropic") result = Mode::Isotropic;
++      else throw std::invalid_argument("OV_EXPOSURE_CONTROL must be full, baseline, or isotropic");
++      std::cerr << "[EXPOSURE CONTROL] mode=" << name(result)
++                << "; patch fitting=" << (result == Mode::Full ? "enabled" : "disabled") << '\n';
++      return result;
++    }();
++    return selected;
++  }
++
++  // This is the EXISTING fallback rule, not a newly calibrated noise model.
++  // Zero is the feature database sentinel for the configured baseline R.
++  static Eigen::Matrix2d fallback_covariance(Mode mode, double blur) {
++    if (mode == Mode::Baseline || !(blur >= 0.75)) return Eigen::Matrix2d::Zero();
++    const double variance = std::min(25.0, std::max(4.0, 0.25 * blur * blur));
++    return variance * Eigen::Matrix2d::Identity();
++  }
++};
++} // namespace ov_core
++#endif

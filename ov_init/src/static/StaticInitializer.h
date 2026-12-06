@@ -76,10 +76,11 @@ public:
    * @param[out] order Order of the covariance matrix
    * @param[out] t_imu Our imu type element
    * @param wait_for_jerk If true we will wait for a "jerk"
+   * @param camera_timestamp Camera time at the end of the disparity window; negative uses the latest IMU reading
    * @return True if we have successfully initialized our system
    */
   bool initialize(double &timestamp, Eigen::MatrixXd &covariance, std::vector<std::shared_ptr<ov_type::Type>> &order,
-                  std::shared_ptr<ov_type::IMU> t_imu, bool wait_for_jerk = true);
+                  std::shared_ptr<ov_type::IMU> t_imu, bool wait_for_jerk = true, double camera_timestamp = -1.0);
 
 private:
   /// Initialization parameters

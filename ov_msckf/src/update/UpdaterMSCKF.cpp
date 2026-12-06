@@ -22,6 +22,7 @@
 #include "UpdaterMSCKF.h"
 
 #include "UpdaterHelper.h"
+#include "track/ExposureDebug.h"
 
 #include "feat/Feature.h"
 #include "feat/FeatureInitializer.h"
@@ -205,6 +206,8 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     // Each pair of rows describes one raw pixel observation. Whiten BEFORE
     // eliminating the landmark: the existing nullspace/compression routines
     // assume isotropic noise and do not carry a general covariance matrix.
+    auto &debug_writer = ExposureDebug::instance();
+    std::vector<ExposureDebug::UpdateObservation> debug_observations;
     int row = 0;
     for (const auto &pair : feat.timestamps) {
       const auto cov_it = (*it2)->uv_covariances.find(pair.first);
@@ -220,6 +223,13 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
         }
         const Eigen::Matrix2d L = cov.llt().matrixL();
         const Eigen::Matrix2d W = L.triangularView<Eigen::Lower>().solve(Eigen::Matrix2d::Identity());
+        if (debug_writer.enabled()) {
+          ExposureDebug::UpdateObservation d;
+          d.time = pair.second[k]; d.camera = pair.first;
+          d.covariance = cov; d.raw_residual = res.segment<2>(row);
+          d.white_residual = W * d.raw_residual;
+          debug_observations.push_back(d);
+        }
         res.segment<2>(row) = (W * res.segment<2>(row)).eval();
         H_f.middleRows(row, 2) = (W * H_f.middleRows(row, 2)).eval();
         H_x.middleRows(row, 2) = (W * H_x.middleRows(row, 2)).eval();
@@ -245,6 +255,10 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
       chi2_check = boost::math::quantile(chi_squared_dist, 0.95);
       PRINT_WARNING(YELLOW "chi2_check over the residual limit - %d\n" RESET, (int)res.rows());
     }
+
+    if (debug_writer.enabled())
+      debug_writer.update(feat.featid, debug_observations, _options.sigma_pix_sq,
+                          chi2, _options.chi2_multipler * chi2_check);
 
     // Check if we should delete or not
     if (chi2 > _options.chi2_multipler * chi2_check) {

@@ -30,6 +30,7 @@
 #include "utils/dataset_reader.h"
 #include "utils/print.h"
 #include "utils/sensor_data.h"
+#include "utils/ExposureCsv.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -174,23 +175,7 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
     _node->declare_parameter<std::string>("exposure_csv", "");
   const std::string exposure_csv = _node->get_parameter("exposure_csv").as_string();
   if (!exposure_csv.empty()) {
-    std::ifstream file(exposure_csv);
-    if (!file)
-      throw std::runtime_error("Cannot open exposure_csv: " + exposure_csv);
-    std::string line;
-    while (std::getline(file, line)) {
-      if (line.empty() || line[0] == '#' || line.find("timestamp_ns") == 0)
-        continue;
-      const auto comma = line.find(',');
-      if (comma == std::string::npos)
-        throw std::runtime_error("Malformed exposure CSV row: " + line);
-      const int64_t stamp = std::stoll(line.substr(0, comma));
-      const double duration = std::stod(line.substr(comma + 1)) * 1e-9;
-      if (!std::isfinite(duration) || duration <= 0.0 || duration > 0.05)
-        throw std::runtime_error("Invalid exposure duration in CSV: " + line);
-      if (!exposure_seconds_by_stamp.emplace(stamp, duration).second)
-        throw std::runtime_error("Duplicate timestamp in exposure CSV: " + line);
-    }
+    exposure_seconds_by_stamp = load_exposure_csv(exposure_csv);
     PRINT_INFO("[EXPOSURE]: loaded %zu durations from %s\n", exposure_seconds_by_stamp.size(), exposure_csv.c_str());
   }
 
@@ -199,7 +184,10 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
   _node->declare_parameter<std::string>("topic_imu", "/imu0");
   _node->get_parameter("topic_imu", topic_imu);
   parser->parse_external("relative_config_imu", "imu0", "rostopic", topic_imu);
-  sub_imu = _node->create_subscription<sensor_msgs::msg::Imu>(topic_imu, rclcpp::SensorDataQoS(),
+  auto imu_qos = rclcpp::SensorDataQoS();
+  if (!_app->get_params().use_multi_threading_subs)
+    imu_qos.keep_last(4000);
+  sub_imu = _node->create_subscription<sensor_msgs::msg::Imu>(topic_imu, imu_qos,
                                                               std::bind(&ROS2Visualizer::callback_inertial, this, std::placeholders::_1));
   PRINT_INFO("subscribing to IMU: %s\n", topic_imu.c_str());
 
@@ -240,7 +228,7 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
       // auto sub = _node->create_subscription<sensor_msgs::msg::Image>(
       //    cam_topic, rclcpp::SensorDataQoS(), std::bind(&ROS2Visualizer::callback_monocular, this, std::placeholders::_1, i));
       auto sub = _node->create_subscription<sensor_msgs::msg::Image>(
-          cam_topic, 10, [this, i](const sensor_msgs::msg::Image::SharedPtr msg0) { callback_monocular(msg0, i); });
+          cam_topic, _app->get_params().use_multi_threading_subs ? 10 : 200, [this, i](const sensor_msgs::msg::Image::SharedPtr msg0) { callback_monocular(msg0, i); });
       subs_cam.push_back(sub);
       PRINT_INFO("subscribing to cam (mono): %s\n", cam_topic.c_str());
     }
@@ -483,60 +471,58 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
   _app->feed_measurement_imu(message);
   visualize_odometry(message.timestamp);
 
-  // If the processing queue is currently active / running just return so we can keep getting measurements
-  // Otherwise create a second thread to do our update in an async manor
-  // The visualization of the state, images, and features will be synchronous with the update!
-  if (thread_update_running)
-    return;
-  thread_update_running = true;
-  std::thread thread([&] {
-    // Lock on the queue (prevents new images from appending)
-    std::lock_guard<std::mutex> lck(camera_queue_mtx);
-
-    // Count how many unique image streams
-    std::map<int, bool> unique_cam_ids;
-    for (const auto &cam_msg : camera_queue) {
-      unique_cam_ids[cam_msg.sensor_ids.at(0)] = true;
-    }
-
-    // If we do not have enough unique cameras then we need to wait
-    // We should wait till we have one of each camera to ensure we propagate in the correct order
-    auto params = _app->get_params();
-    size_t num_unique_cameras = (params.state_options.num_cameras == 2) ? 1 : params.state_options.num_cameras;
-    if (unique_cam_ids.size() == num_unique_cameras) {
-
-      // Loop through our queue and see if we are able to process any of our camera measurements
-      // We are able to process if we have at least one IMU measurement greater than the camera time
-      double timestamp_imu_inC = message.timestamp - _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
-      while (!camera_queue.empty() &&
-             camera_queue.at(0).timestamp + 0.5 * camera_queue.at(0).exposure_seconds < timestamp_imu_inC) {
-        auto rT0_1 = boost::posix_time::microsec_clock::local_time();
-        double update_dt = 100.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
-        if (camera_queue.front().exposure_seconds > 0.0 && exposure_imu_buffer.size() >= 2) {
-          auto &camera = camera_queue.front();
-          camera.exposure_imu.assign(exposure_imu_buffer.begin(), exposure_imu_buffer.end());
-          const auto state = _app->get_state();
-          camera.cam_to_imu_offset = state->_calib_dt_CAMtoIMU->value()(0);
-          camera.gyro_bias = state->_imu->bias_g();
-          camera.R_ItoC = state->_calib_IMUtoCAM.at(camera.sensor_ids.at(0))->Rot();
-        }
-        _app->feed_measurement_camera(camera_queue.at(0));
-        visualize();
-        camera_queue.pop_front();
-        auto rT0_2 = boost::posix_time::microsec_clock::local_time();
-        double time_total = (rT0_2 - rT0_1).total_microseconds() * 1e-6;
-        PRINT_INFO(BLUE "[TIME]: %.4f seconds total (%.1f hz, %.2f ms behind)\n" RESET, time_total, 1.0 / time_total, update_dt);
-      }
-    }
-    thread_update_running = false;
-  });
-
-  // If we are single threaded, then run single threaded
-  // Otherwise detach this thread so it runs in the background!
+  latest_imu_timestamp.store(message.timestamp);
   if (!_app->get_params().use_multi_threading_subs) {
-    thread.join();
-  } else {
-    thread.detach();
+    process_camera_queue(message.timestamp);
+    return;
+  }
+  if (thread_update_running.exchange(true))
+    return;
+  // Capture the timestamp by value: camera processing outlives this callback.
+  std::thread([this, timestamp = message.timestamp] {
+    process_camera_queue(timestamp);
+    thread_update_running = false;
+  }).detach();
+}
+
+void ROS2Visualizer::process_camera_queue(double timestamp) {
+  // Lock on the queue (prevents new images from appending)
+  std::lock_guard<std::mutex> lck(camera_queue_mtx);
+
+  // Count how many unique image streams
+  std::map<int, bool> unique_cam_ids;
+  for (const auto &cam_msg : camera_queue) {
+    unique_cam_ids[cam_msg.sensor_ids.at(0)] = true;
+  }
+
+  // If we do not have enough unique cameras then we need to wait
+  // We should wait till we have one of each camera to ensure we propagate in the correct order
+  auto params = _app->get_params();
+  size_t num_unique_cameras = (params.state_options.num_cameras == 2) ? 1 : params.state_options.num_cameras;
+  if (unique_cam_ids.size() == num_unique_cameras) {
+
+    // Loop through our queue and see if we are able to process any of our camera measurements
+    // We are able to process if we have at least one IMU measurement greater than the camera time
+    double timestamp_imu_inC = timestamp - _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
+    while (!camera_queue.empty() &&
+           camera_queue.at(0).timestamp + 0.5 * camera_queue.at(0).exposure_seconds < timestamp_imu_inC) {
+      auto rT0_1 = boost::posix_time::microsec_clock::local_time();
+      double update_dt = 1000.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
+      if (camera_queue.front().exposure_seconds > 0.0 && exposure_imu_buffer.size() >= 2) {
+        auto &camera = camera_queue.front();
+        camera.exposure_imu.assign(exposure_imu_buffer.begin(), exposure_imu_buffer.end());
+        const auto state = _app->get_state();
+        camera.cam_to_imu_offset = state->_calib_dt_CAMtoIMU->value()(0);
+        camera.gyro_bias = state->_imu->bias_g();
+        camera.R_ItoC = state->_calib_IMUtoCAM.at(camera.sensor_ids.at(0))->Rot();
+      }
+      _app->feed_measurement_camera(camera_queue.at(0));
+      visualize();
+      camera_queue.pop_front();
+      auto rT0_2 = boost::posix_time::microsec_clock::local_time();
+      double time_total = (rT0_2 - rT0_1).total_microseconds() * 1e-6;
+      PRINT_INFO(BLUE "[TIME]: %.4f seconds total (%.1f hz, %.2f ms behind)\n" RESET, time_total, 1.0 / time_total, update_dt);
+    }
   }
 }
 
@@ -567,6 +553,9 @@ void ROS2Visualizer::callback_monocular(const sensor_msgs::msg::Image::SharedPtr
   if (duration != exposure_seconds_by_stamp.end()) {
     message.exposure_seconds = duration->second;
     ++exposure_frames_matched;
+  } else if (!exposure_seconds_by_stamp.empty()) {
+    throw std::runtime_error("Image timestamp " + std::to_string(image_stamp_ns) +
+                             " is absent from exposure CSV. Use the CSV generated with this bag.");
   }
   if (!exposure_seconds_by_stamp.empty() && ++exposure_frames_seen == 50 && exposure_frames_matched == 0)
     PRINT_WARNING("[EXPOSURE]: no image stamps matched the first 50 CSV lookups; check the original image.header.stamp\n");
@@ -582,9 +571,15 @@ void ROS2Visualizer::callback_monocular(const sensor_msgs::msg::Image::SharedPtr
   }
 
   // append it to our queue of images
-  std::lock_guard<std::mutex> lck(camera_queue_mtx);
-  camera_queue.push_back(message);
-  std::sort(camera_queue.begin(), camera_queue.end());
+  {
+    std::lock_guard<std::mutex> lck(camera_queue_mtx);
+    camera_queue.push_back(message);
+    std::sort(camera_queue.begin(), camera_queue.end());
+  }
+  // A late-arriving image may already be covered by the buffered IMU. Drain
+  // here too, so the final image does not depend on a later callback arriving.
+  if (!_app->get_params().use_multi_threading_subs && latest_imu_timestamp.load() >= 0.0)
+    process_camera_queue(latest_imu_timestamp.load());
 }
 
 void ROS2Visualizer::callback_stereo(const sensor_msgs::msg::Image::ConstSharedPtr msg0, const sensor_msgs::msg::Image::ConstSharedPtr msg1,

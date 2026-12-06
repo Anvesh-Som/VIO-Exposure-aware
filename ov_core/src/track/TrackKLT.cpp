@@ -21,6 +21,8 @@
 
 #include "TrackKLT.h"
 #include "ExposurePatch.h"
+#include "ExposureControl.h"
+#include "ExposureDebug.h"
 
 #include "Grider_FAST.h"
 #include "Grider_GRID.h"
@@ -95,6 +97,8 @@ void TrackKLT::feed_new_camera(const CameraData &message) {
 }
 
 void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
+  const auto control_mode = ExposureControl::mode();
+  const bool patch_processing = control_mode == ExposureControl::Mode::Full;
 
   // Lock this data feed for this camera
   size_t cam_id = message.sensor_ids.at(msg_id);
@@ -124,7 +128,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     img_mask_last[cam_id] = mask;
     pts_last[cam_id] = good_left;
     ids_last[cam_id] = good_ids_left;
-    if (!raw_image.empty()) {
+    if (patch_processing && !raw_image.empty()) {
       for (size_t i = 0; i < good_left.size(); ++i) {
         const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), good_left[i].pt,
                                                           message.timestamp, message.exposure_seconds);
@@ -152,7 +156,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   perform_detection_monocular(img_pyramid_last[cam_id], img_mask_last[cam_id], pts_left_old, ids_left_old);
   // Detection may have added points in the previous image. Give them a sharp
   // template before tracking them into this frame.
-  if (!raw_image.empty() && !raw_last[cam_id].empty() && last_timestamp.count(cam_id)) {
+  if (patch_processing && !raw_image.empty() && !raw_last[cam_id].empty() && last_timestamp.count(cam_id)) {
     for (size_t i = 0; i < pts_left_old.size(); ++i) {
       if (references.count(ids_left_old[i]))
         continue;
@@ -211,29 +215,46 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   }
 
   // Update our feature database, with theses new observations
-  size_t exposure_candidates = 0, exposure_refined = 0;
+  auto &debug_writer = ExposureDebug::instance();
+  const bool debug_enabled = debug_writer.enabled() && !raw_image.empty();
+  const bool debug_frame = debug_enabled && debug_writer.frame(cam_id, message.timestamp);
+  std::set<std::string> debug_categories;
+  ExposurePatch::Diagnostics debug;
+  size_t exposure_candidates = 0, exposure_refined = 0, control_weighted = 0;
   for (size_t i = 0; i < good_left.size(); i++) {
+    const cv::Point2f debug_before = good_left[i].pt;
+    if (debug_enabled) debug = ExposurePatch::Diagnostics();
+    double debug_blur = -1.0;
+    bool debug_attempted = false, debug_success = false;
     Eigen::Matrix2d covariance = Eigen::Matrix2d::Zero(); // default OpenVINS noise
     if (!raw_image.empty()) {
       const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), good_left[i].pt,
                                                         message.timestamp, message.exposure_seconds);
-      if (blur >= 0.75) {
-        const double variance = std::min(25.0, std::max(4.0, 0.25 * blur * blur));
-        covariance = variance * Eigen::Matrix2d::Identity();
-      }
-      if (blur >= 0.75 && references.count(good_ids_left[i]) && !references.at(good_ids_left[i]).pixels.empty()) {
+      debug_blur = blur;
+      covariance = ExposureControl::fallback_covariance(control_mode, blur);
+      if (covariance(0, 0) > 0.0) ++control_weighted;
+      if (patch_processing && blur >= 0.75 && references.count(good_ids_left[i]) && !references.at(good_ids_left[i]).pixels.empty()) {
         ++exposure_candidates;
         // On fit failure, retain KLT's location with conservatively inflated
         // noise. A poor patch match must never become a confident observation.
-        if (ExposurePatch::refine(raw_image, *camera_calib.at(cam_id), message, references.at(good_ids_left[i]),
-                                  good_left[i].pt, covariance))
-          ++exposure_refined;
+        debug_attempted = true;
+        debug_success = ExposurePatch::refine(raw_image, *camera_calib.at(cam_id), message, references.at(good_ids_left[i]),
+                                  good_left[i].pt, covariance, debug_enabled ? &debug : nullptr);
+        if (debug_success) ++exposure_refined;
       }
-      if (blur >= 0.0 && blur < 0.75) {
+      if (patch_processing && blur >= 0.0 && blur < 0.75) {
         ExposurePatch::Reference candidate;
         if (ExposurePatch::make_reference(raw_image, good_left[i].pt, message.timestamp, candidate))
           references[good_ids_left[i]] = std::move(candidate);
       }
+    }
+    if (debug_enabled) {
+      const auto ref_it = references.find(good_ids_left[i]);
+      const ExposurePatch::Reference *ref = ref_it == references.end() ? nullptr : &ref_it->second;
+      debug_writer.observation(message, cam_id, good_ids_left[i], raw_image, *camera_calib.at(cam_id),
+                               debug_before, good_left[i].pt, debug_blur, covariance, ref,
+                               debug_attempted, debug_success, debug, debug_frame, debug_categories,
+                               patch_processing ? nullptr : ExposureControl::name(control_mode));
     }
     cv::Point2f npt_l = camera_calib.at(cam_id)->undistort_cv(good_left.at(i).pt);
     database->update_feature(good_ids_left.at(i), message.timestamp, cam_id, good_left.at(i).pt.x, good_left.at(i).pt.y, npt_l.x,
@@ -243,6 +264,10 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     PRINT_DEBUG("[EXPOSURE]: cam%zu at %.6f: %zu candidates, %zu refined, %zu KLT observations\n", cam_id,
                 message.timestamp, exposure_candidates, exposure_refined, good_left.size());
 
+  if (!patch_processing && message.exposure_seconds > 0.0)
+    PRINT_DEBUG("[CONTROL FRAME]: mode=%s t=%.9f observations=%zu weighted=%zu refined=0\n",
+                ExposureControl::name(control_mode), message.timestamp, good_left.size(), control_weighted);
+
   // Ref/ID lifetime must follow the track lifetime, including failed RANSAC.
   std::unordered_map<size_t, ExposurePatch::Reference> surviving;
   for (const size_t id : good_ids_left) {
@@ -251,7 +276,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
       surviving.emplace(id, std::move(it->second));
   }
   references = std::move(surviving);
-  if (!raw_image.empty()) {
+  if (patch_processing && !raw_image.empty()) {
     raw_last[cam_id] = raw_image;
     last_timestamp[cam_id] = message.timestamp;
     last_exposure_seconds[cam_id] = message.exposure_seconds;

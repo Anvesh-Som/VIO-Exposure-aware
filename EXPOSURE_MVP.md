@@ -20,8 +20,10 @@ The first column must equal the `sensor_msgs/Image.header.stamp` in integer
 nanoseconds after ROS 2 conversion. The second is the actual integration time,
 not the camera frame period. No attempt is made to infer exposure from brightness.
 Check the metadata source and the converted timestamps before running the bag.
-Rows absent from the CSV use unmodified KLT and ordinary MSCKF measurement noise.
-Invalid, duplicate, or greater-than-50-ms durations stop startup with an error.
+With the TUM-VIE input update, an image absent from a supplied CSV stops the run.
+Invalid, duplicate, empty, or greater-than-one-second durations stop startup with an error.
+For baseline tracking, omit exposure_csv entirely. See the TUM-VIE converter bundle
+README for the Galactic setup, serial processing launcher, and native bag conversion.
 If the dataset has no measured exposure durations, this branch cannot validate
 the exposure-aware model on that sequence.
 

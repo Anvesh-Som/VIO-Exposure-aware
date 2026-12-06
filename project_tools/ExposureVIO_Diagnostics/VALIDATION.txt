@@ -1,0 +1,42 @@
+ExposureVIO_Diagnostics validation
+
+Source compatibility:
+  All 32 files in the user's asked.zip were compared byte for byte with the
+  audited project files. They match, including run_openvins.sh.
+
+Patch installation:
+  Exact-source hash check: PASS.
+  git apply --check: PASS.
+  Install / reverse / reinstall in a separate checkout: PASS.
+  Refusal on incompatible source: PASS.
+  Original project checkout was not modified by these checks.
+
+Native C++ checks (OpenCV 4.10 public headers/libraries, C++14, Eigen):
+  Instrumented ExposurePatch.cpp + diagnostic writer: compiled and executed.
+  Instrumented TrackKLT.cpp: syntax check with ROS_AVAILABLE=0 passed.
+  Instrumented UpdaterMSCKF.cpp: syntax check with ROS_AVAILABLE=0 passed.
+  No ROS middleware changes are included in this patch.
+
+Controlled synthetic rotation-blur test, not TUM-VIE measurements:
+  Input midpoint error: 0.430115 pixels.
+  Fitted midpoint error: 0.00235990 pixels.
+  Raw covariance eigenvalues: 0.00193303, 0.00477159 pixel squared.
+  Covariance after floor: identity, eigenvalues 1 and 1 pixel squared.
+  Diagnostic-on/off point/covariance/return status: exactly equal.
+  25 additional input offsets: diagnostic-on/off outputs exactly equal.
+  Stale-reference fallback: original coordinate/covariance retained.
+
+Python and shell:
+  Python install.py / render.py byte compilation: PASS.
+  record.sh and tests/run_smoke.sh shell syntax checks: PASS.
+  Renderer exercised on an actual C++ diagnostic export: PASS.
+  Generated diagnostic figure inspected visually.
+
+Not performed here:
+  Full ROS 2 Galactic colcon build.
+  End-to-end Docker rosbag playback with the new diagnostics.
+  Measurement-coordinate accuracy or covariance-calibration evaluation on TUM-VIE.
+
+Diagnostic runs intentionally add work and file I/O. They are not timing or
+accuracy benchmarks. Use a slow playback rate for recording, then disable
+diagnostics for normal evaluation.

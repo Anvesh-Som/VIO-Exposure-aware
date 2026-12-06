@@ -8,3 +8,25 @@ doxgen_generated
 *.swo
 doc
 .vscode
+
+# Local build and Python outputs
+/install/
+/log/
+__pycache__/
+*.py[cod]
+
+# Recordings and archive duplicates
+*.db3
+*.db3-shm
+*.db3-wal
+*.mcap
+*.bag
+*.zip
+*.tar
+*.tar.gz
+
+# Local environments and credentials
+.venv/
+venv/
+.env
+.env.*

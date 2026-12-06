@@ -19,12 +19,23 @@ public:
     double time = 0.0;
   };
 
+  // Optional diagnostics only. These are pixel measurement covariances, not
+  // the filter's pose/state covariance. Empty images mean no valid model.
+  struct Diagnostics {
+    const char *reason = "not_attempted";
+    int iterations = 0;
+    cv::Point2f evaluated_point;
+    double cost_before = -1.0, cost_after = -1.0;
+    Eigen::Matrix2d raw_covariance = Eigen::Matrix2d::Zero();
+    cv::Mat1f predicted_before, observed_before, predicted_after, observed_after;
+  };
+
   static bool rotation_between(const CameraData &data, double from, double to, Eigen::Matrix3d &rotation);
   static double streak_pixels(const CameraData &data, CamBase &camera, const cv::Point2f &point, double time,
                               double duration);
   static bool make_reference(const cv::Mat1f &image, cv::Point2f point, double time, Reference &reference);
   static bool refine(const cv::Mat1f &image, CamBase &camera, const CameraData &data, const Reference &reference,
-                     cv::Point2f &point, Eigen::Matrix2d &covariance);
+                     cv::Point2f &point, Eigen::Matrix2d &covariance, Diagnostics *debug = nullptr);
 };
 } // namespace ov_core
 

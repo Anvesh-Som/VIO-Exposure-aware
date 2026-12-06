@@ -1,0 +1,1100 @@
+From 7fe8c5dba863117429a3764e545cb8dce52d9ebe Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 23 Sep 2026 12:48:15 -0400
+Subject: [PATCH] Add exposure-aware monocular tracking and MSCKF covariance
+
+---
+ EXPOSURE_MVP.md                      |  90 +++++++++++
+ ov_core/cmake/ROS1.cmake             |   2 +-
+ ov_core/cmake/ROS2.cmake             |   3 +-
+ ov_core/src/feat/Feature.cpp         |  12 ++
+ ov_core/src/feat/Feature.h           |   5 +-
+ ov_core/src/feat/FeatureDatabase.cpp |   9 +-
+ ov_core/src/feat/FeatureDatabase.h   |   5 +-
+ ov_core/src/test_exposure_patch.cpp  |  83 ++++++++++
+ ov_core/src/track/ExposurePatch.cpp  | 225 +++++++++++++++++++++++++++
+ ov_core/src/track/ExposurePatch.h    |  31 ++++
+ ov_core/src/track/TrackKLT.cpp       |  84 +++++++++-
+ ov_core/src/track/TrackKLT.h         |   7 +
+ ov_core/src/utils/sensor_data.h      |  13 +-
+ ov_msckf/launch/subscribe.launch.py  |   2 +
+ ov_msckf/src/ros/ROS2Visualizer.cpp  |  55 ++++++-
+ ov_msckf/src/ros/ROS2Visualizer.h    |   8 +
+ ov_msckf/src/update/UpdaterMSCKF.cpp |  31 +++-
+ 17 files changed, 653 insertions(+), 12 deletions(-)
+ create mode 100644 EXPOSURE_MVP.md
+ create mode 100644 ov_core/src/test_exposure_patch.cpp
+ create mode 100644 ov_core/src/track/ExposurePatch.cpp
+ create mode 100644 ov_core/src/track/ExposurePatch.h
+
+diff --git a/EXPOSURE_MVP.md b/EXPOSURE_MVP.md
+new file mode 100644
+index 0000000..135472d
+--- /dev/null
++++ b/EXPOSURE_MVP.md
+@@ -0,0 +1,90 @@
++# Exposure-aware monocular OpenVINS MVP (ROS 2 Galactic)
++
++This branch implements the rotation-only version of our strong exposure VIO model:
++gyro-integrated image formation, patch fitting for the exposure-midpoint feature,
++and an observation-specific 2 x 2 pixel covariance inside the MSCKF update.
++There are no new estimator state variables. All behavior is opt-in: without
++`exposure_csv`, ordinary OpenVINS tracking and default isotropic noise apply.
++
++## Input contract
++
++Create a two-column UTF-8 CSV **from measured camera metadata**:
++
++```csv
++timestamp_ns,exposure_ns
++1403638123456789012,5800000
++1403638123506789012,6400000
++```
++
++The first column must equal the `sensor_msgs/Image.header.stamp` in integer
++nanoseconds after ROS 2 conversion. The second is the actual integration time,
++not the camera frame period. No attempt is made to infer exposure from brightness.
++Check the metadata source and the converted timestamps before running the bag.
++Rows absent from the CSV use unmodified KLT and ordinary MSCKF measurement noise.
++Invalid, duplicate, or greater-than-50-ms durations stop startup with an error.
++If the dataset has no measured exposure durations, this branch cannot validate
++the exposure-aware model on that sequence.
++
++## Build and launch
++
++Use an Ubuntu 20.04 / ROS 2 Galactic environment with OpenVINS dependencies.
++The repository includes `Dockerfile_ros2_20_04`. In a ROS 2 workspace, put this
++checkout under `src/open_vins`, then:
++
++```bash
++source /opt/ros/galactic/setup.bash
++colcon build --symlink-install --packages-up-to ov_msckf
++source install/setup.bash
++ros2 launch ov_msckf subscribe.launch.py config:=tum_vi use_stereo:=false max_cameras:=1 \
++  rviz_enable:=false exposure_csv:=/absolute/path/to/exposure.csv
++ros2 bag play /absolute/path/to/tumvi_ros2_bag
++```
++
++Copy `config/tum_vi/estimator_config.yaml` and its companion calibration and
++mask files if you need different settings. Use `config_path:=/absolute/path/to/estimator_config.yaml`
++to select that copy. In it, set `max_slam: 0` to evaluate only the MSCKF path,
++and leave `downsample_cameras: false` (the patch code and supplied intrinsics
++must agree on pixel scale). The calibration and image topics must match the bag.
++Run the same bag first with `exposure_csv:=""` to establish a baseline.
++
++## Implemented behavior
++
++1. The ROS 2 subscriber buffers one second of IMU messages and waits through
++   the end of an image's exposure before passing it to the estimator. It retains
++   the image's original midpoint timestamp for propagation and MSCKF cloning.
++2. KLT provides a coarse location. When the IMU predicts less than 0.75 px of
++   rotation blur, the tracker may cache a raw 41 x 41 sharp patch. For a later
++   blurred frame, it warps the reference with seven within-exposure rotations
++   using the calibrated OpenVINS camera projection (including distortion).
++3. An 11 x 11 image region is matched against this integrated prediction. A
++   gain and offset handle local brightness changes. The fitted pixel coordinate
++   and anisotropic inverse-curvature covariance are stored with the observation.
++   Poor fits or references older than 0.35 s retain KLT with inflated isotropic
++   noise when the predicted blur is large. Missing IMU coverage uses normal KLT.
++4. Before each MSCKF feature's landmark null-space projection, its raw pixel
++   residual, feature Jacobian, and state Jacobian are all whitened with that
++   observation's 2 x 2 covariance. Standard measurements use the configured
++   `up_msckf_sigma_px` value. Gating, measurement compression, and EKF update
++   then operate with identity noise.
++
++This is a **research MVP**, not a calibrated VIO performance result. The code
++assumes global shutter, a predominantly static scene, and rotation-dominated
++motion over the exposure. KLT and its RANSAC still run before patch refinement,
++so severely blurred features lost by KLT cannot yet be recovered. The patch
++curvature gets a conservative 1 px variance floor; its coverage needs to be
++calibrated with synthetic known-midpoint trials before interpreting the filter's
++reported uncertainty. No dataset or camera exposure metadata is bundled.
++
++Useful baselines: stock OpenVINS; exposure patch coordinates with a fixed
++isotropic covariance; and full patch + anisotropic covariance. Evaluate midpoint
++feature error and covariance coverage on controlled renderings, then track survival,
++MSCKF acceptance, runtime, and aligned trajectory error on real sequences.
++
++The standalone synthetic smoke test builds without ROS:
++
++```bash
++g++ -std=c++17 -O2 -Iov_core/src -I/usr/include/eigen3 \
++  ov_core/src/test_exposure_patch.cpp ov_core/src/track/ExposurePatch.cpp \
++  $(pkg-config --cflags --libs opencv4) -o /tmp/exposure_patch_smoke
++/tmp/exposure_patch_smoke
++```
+diff --git a/ov_core/cmake/ROS1.cmake b/ov_core/cmake/ROS1.cmake
+index 93d0164..558bb3a 100644
+--- a/ov_core/cmake/ROS1.cmake
++++ b/ov_core/cmake/ROS1.cmake
+@@ -48,6 +48,7 @@ list(APPEND LIBRARY_SOURCES
+         src/track/TrackAruco.cpp
+         src/track/TrackDescriptor.cpp
+         src/track/TrackKLT.cpp
++        src/track/ExposurePatch.cpp
+         src/track/TrackSIM.cpp
+         src/types/Landmark.cpp
+         src/feat/Feature.cpp
+@@ -102,4 +103,3 @@ install(TARGETS test_profile
+ )
+ 
+ 
+-
+diff --git a/ov_core/cmake/ROS2.cmake b/ov_core/cmake/ROS2.cmake
+index b4ed9b7..a13b2c3 100644
+--- a/ov_core/cmake/ROS2.cmake
++++ b/ov_core/cmake/ROS2.cmake
+@@ -38,6 +38,7 @@ list(APPEND LIBRARY_SOURCES
+         src/track/TrackAruco.cpp
+         src/track/TrackDescriptor.cpp
+         src/track/TrackKLT.cpp
++        src/track/ExposurePatch.cpp
+         src/track/TrackSIM.cpp
+         src/types/Landmark.cpp
+         src/feat/Feature.cpp
+@@ -83,4 +84,4 @@ target_link_libraries(test_profile ov_core_lib ${thirdparty_libraries})
+ install(TARGETS test_profile DESTINATION lib/${PROJECT_NAME})
+ 
+ # finally define this as the package
+-ament_package()
+\ No newline at end of file
++ament_package()
+diff --git a/ov_core/src/feat/Feature.cpp b/ov_core/src/feat/Feature.cpp
+index 05532d1..1346dcb 100644
+--- a/ov_core/src/feat/Feature.cpp
++++ b/ov_core/src/feat/Feature.cpp
+@@ -31,11 +31,13 @@ void Feature::clean_old_measurements(const std::vector<double> &valid_times) {
+     // Assert that we have all the parts of a measurement
+     assert(timestamps[pair.first].size() == uvs[pair.first].size());
+     assert(timestamps[pair.first].size() == uvs_norm[pair.first].size());
++    assert(timestamps[pair.first].size() == uv_covariances[pair.first].size());
+ 
+     // Our iterators
+     auto it1 = timestamps[pair.first].begin();
+     auto it2 = uvs[pair.first].begin();
+     auto it3 = uvs_norm[pair.first].begin();
++    auto it4 = uv_covariances[pair.first].begin();
+ 
+     // Loop through measurement times, remove ones that are not in our timestamps
+     while (it1 != timestamps[pair.first].end()) {
+@@ -43,10 +45,12 @@ void Feature::clean_old_measurements(const std::vector<double> &valid_times) {
+         it1 = timestamps[pair.first].erase(it1);
+         it2 = uvs[pair.first].erase(it2);
+         it3 = uvs_norm[pair.first].erase(it3);
++        it4 = uv_covariances[pair.first].erase(it4);
+       } else {
+         ++it1;
+         ++it2;
+         ++it3;
++        ++it4;
+       }
+     }
+   }
+@@ -60,11 +64,13 @@ void Feature::clean_invalid_measurements(const std::vector<double> &invalid_time
+     // Assert that we have all the parts of a measurement
+     assert(timestamps[pair.first].size() == uvs[pair.first].size());
+     assert(timestamps[pair.first].size() == uvs_norm[pair.first].size());
++    assert(timestamps[pair.first].size() == uv_covariances[pair.first].size());
+ 
+     // Our iterators
+     auto it1 = timestamps[pair.first].begin();
+     auto it2 = uvs[pair.first].begin();
+     auto it3 = uvs_norm[pair.first].begin();
++    auto it4 = uv_covariances[pair.first].begin();
+ 
+     // Loop through measurement times, remove ones that are in our timestamps
+     while (it1 != timestamps[pair.first].end()) {
+@@ -72,10 +78,12 @@ void Feature::clean_invalid_measurements(const std::vector<double> &invalid_time
+         it1 = timestamps[pair.first].erase(it1);
+         it2 = uvs[pair.first].erase(it2);
+         it3 = uvs_norm[pair.first].erase(it3);
++        it4 = uv_covariances[pair.first].erase(it4);
+       } else {
+         ++it1;
+         ++it2;
+         ++it3;
++        ++it4;
+       }
+     }
+   }
+@@ -89,11 +97,13 @@ void Feature::clean_older_measurements(double timestamp) {
+     // Assert that we have all the parts of a measurement
+     assert(timestamps[pair.first].size() == uvs[pair.first].size());
+     assert(timestamps[pair.first].size() == uvs_norm[pair.first].size());
++    assert(timestamps[pair.first].size() == uv_covariances[pair.first].size());
+ 
+     // Our iterators
+     auto it1 = timestamps[pair.first].begin();
+     auto it2 = uvs[pair.first].begin();
+     auto it3 = uvs_norm[pair.first].begin();
++    auto it4 = uv_covariances[pair.first].begin();
+ 
+     // Loop through measurement times, remove ones that are older then the specified one
+     while (it1 != timestamps[pair.first].end()) {
+@@ -101,10 +111,12 @@ void Feature::clean_older_measurements(double timestamp) {
+         it1 = timestamps[pair.first].erase(it1);
+         it2 = uvs[pair.first].erase(it2);
+         it3 = uvs_norm[pair.first].erase(it3);
++        it4 = uv_covariances[pair.first].erase(it4);
+       } else {
+         ++it1;
+         ++it2;
+         ++it3;
++        ++it4;
+       }
+     }
+   }
+diff --git a/ov_core/src/feat/Feature.h b/ov_core/src/feat/Feature.h
+index f0bd8a8..551205d 100644
+--- a/ov_core/src/feat/Feature.h
++++ b/ov_core/src/feat/Feature.h
+@@ -51,6 +51,9 @@ public:
+   /// UV normalized coordinates that this feature has been seen from (mapped by camera ID)
+   std::unordered_map<size_t, std::vector<Eigen::VectorXf>> uvs_norm;
+ 
++  /// Pixel-space measurement covariance, aligned with timestamps/uvs. Zero means use the updater's configured isotropic noise.
++  std::unordered_map<size_t, std::vector<Eigen::Matrix2d>> uv_covariances;
++
+   /// Timestamps of each UV measurement (mapped by camera ID)
+   std::unordered_map<size_t, std::vector<double>> timestamps;
+ 
+@@ -97,4 +100,4 @@ public:
+ 
+ } // namespace ov_core
+ 
+-#endif /* OV_CORE_FEATURE_H */
+\ No newline at end of file
++#endif /* OV_CORE_FEATURE_H */
+diff --git a/ov_core/src/feat/FeatureDatabase.cpp b/ov_core/src/feat/FeatureDatabase.cpp
+index 0e18b24..356659c 100644
+--- a/ov_core/src/feat/FeatureDatabase.cpp
++++ b/ov_core/src/feat/FeatureDatabase.cpp
+@@ -48,6 +48,7 @@ bool FeatureDatabase::get_feature_clone(size_t id, Feature &feat) {
+   feat.to_delete = temp->to_delete;
+   feat.uvs = temp->uvs;
+   feat.uvs_norm = temp->uvs_norm;
++  feat.uv_covariances = temp->uv_covariances;
+   feat.timestamps = temp->timestamps;
+   feat.anchor_cam_id = temp->anchor_cam_id;
+   feat.anchor_clone_timestamp = temp->anchor_clone_timestamp;
+@@ -56,7 +57,8 @@ bool FeatureDatabase::get_feature_clone(size_t id, Feature &feat) {
+   return true;
+ }
+ 
+-void FeatureDatabase::update_feature(size_t id, double timestamp, size_t cam_id, float u, float v, float u_n, float v_n) {
++void FeatureDatabase::update_feature(size_t id, double timestamp, size_t cam_id, float u, float v, float u_n, float v_n,
++                                     const Eigen::Matrix2d &covariance) {
+ 
+   // Find this feature using the ID lookup
+   std::lock_guard<std::mutex> lck(mtx);
+@@ -66,6 +68,7 @@ void FeatureDatabase::update_feature(size_t id, double timestamp, size_t cam_id,
+     // Append this new information to it!
+     feat->uvs[cam_id].push_back(Eigen::Vector2f(u, v));
+     feat->uvs_norm[cam_id].push_back(Eigen::Vector2f(u_n, v_n));
++    feat->uv_covariances[cam_id].push_back(covariance);
+     feat->timestamps[cam_id].push_back(timestamp);
+     return;
+   }
+@@ -78,6 +81,7 @@ void FeatureDatabase::update_feature(size_t id, double timestamp, size_t cam_id,
+   feat->featid = id;
+   feat->uvs[cam_id].push_back(Eigen::Vector2f(u, v));
+   feat->uvs_norm[cam_id].push_back(Eigen::Vector2f(u_n, v_n));
++  feat->uv_covariances[cam_id].push_back(covariance);
+   feat->timestamps[cam_id].push_back(timestamp);
+ 
+   // Append this new feature into our database
+@@ -293,6 +297,7 @@ void FeatureDatabase::append_new_measurements(const std::shared_ptr<FeatureDatab
+           temp->timestamps[cam_id] = feat.second->timestamps.at(cam_id);
+           temp->uvs[cam_id] = feat.second->uvs.at(cam_id);
+           temp->uvs_norm[cam_id] = feat.second->uvs_norm.at(cam_id);
++          temp->uv_covariances[cam_id] = feat.second->uv_covariances.at(cam_id);
+         } else {
+           auto temp_times = temp->timestamps.at(cam_id);
+           for (size_t i = 0; i < feat.second->timestamps.at(cam_id).size(); i++) {
+@@ -301,6 +306,7 @@ void FeatureDatabase::append_new_measurements(const std::shared_ptr<FeatureDatab
+               temp->timestamps.at(cam_id).push_back(feat.second->timestamps.at(cam_id).at(i));
+               temp->uvs.at(cam_id).push_back(feat.second->uvs.at(cam_id).at(i));
+               temp->uvs_norm.at(cam_id).push_back(feat.second->uvs_norm.at(cam_id).at(i));
++              temp->uv_covariances.at(cam_id).push_back(feat.second->uv_covariances.at(cam_id).at(i));
+             }
+           }
+         }
+@@ -314,6 +320,7 @@ void FeatureDatabase::append_new_measurements(const std::shared_ptr<FeatureDatab
+       temp->timestamps = feat.second->timestamps;
+       temp->uvs = feat.second->uvs;
+       temp->uvs_norm = feat.second->uvs_norm;
++      temp->uv_covariances = feat.second->uv_covariances;
+       features_idlookup[feat.first] = temp;
+     }
+   }
+diff --git a/ov_core/src/feat/FeatureDatabase.h b/ov_core/src/feat/FeatureDatabase.h
+index df48622..6fba7c1 100644
+--- a/ov_core/src/feat/FeatureDatabase.h
++++ b/ov_core/src/feat/FeatureDatabase.h
+@@ -88,7 +88,8 @@ public:
+    * This will update a given feature based on the passed ID it has.
+    * It will create a new feature, if it is an ID that we have not seen before.
+    */
+-  void update_feature(size_t id, double timestamp, size_t cam_id, float u, float v, float u_n, float v_n);
++  void update_feature(size_t id, double timestamp, size_t cam_id, float u, float v, float u_n, float v_n,
++                      const Eigen::Matrix2d &covariance = Eigen::Matrix2d::Zero());
+ 
+   /**
+    * @brief Get features that do not have newer measurement then the specified time.
+@@ -168,4 +169,4 @@ protected:
+ 
+ } // namespace ov_core
+ 
+-#endif /* OV_CORE_FEATURE_DATABASE_H */
+\ No newline at end of file
++#endif /* OV_CORE_FEATURE_DATABASE_H */
+diff --git a/ov_core/src/test_exposure_patch.cpp b/ov_core/src/test_exposure_patch.cpp
+new file mode 100644
+index 0000000..5ddf545
+--- /dev/null
++++ b/ov_core/src/test_exposure_patch.cpp
+@@ -0,0 +1,83 @@
++// Standalone smoke test: synthesize a rotation-blurred image from a known sharp
++// image and recover a feature's exposure-midpoint coordinate.
++#include "cam/CamBase.h"
++#include "track/ExposurePatch.h"
++
++#include <cmath>
++#include <iostream>
++
++namespace {
++class TestCamera final : public ov_core::CamBase {
++public:
++  TestCamera() : CamBase(128, 128) {}
++  Eigen::Vector2f undistort_f(const Eigen::Vector2f &p) override {
++    return (p - Eigen::Vector2f(64, 64)) / 120.0f;
++  }
++  Eigen::Vector2f distort_f(const Eigen::Vector2f &p) override { return 120.0f * p + Eigen::Vector2f(64, 64); }
++  void compute_distort_jacobian(const Eigen::Vector2d &, Eigen::MatrixXd &dz_dzn, Eigen::MatrixXd &dz_dzeta) override {
++    dz_dzn = 120.0 * Eigen::Matrix2d::Identity();
++    dz_dzeta = Eigen::MatrixXd::Zero(2, 8);
++  }
++};
++
++float bilinear(const cv::Mat1f &image, float x, float y) {
++  const int ix = static_cast<int>(x), iy = static_cast<int>(y);
++  if (ix < 0 || iy < 0 || ix >= image.cols - 1 || iy >= image.rows - 1)
++    return 0.0f;
++  const float dx = x - ix, dy = y - iy;
++  return (1 - dy) * ((1 - dx) * image(iy, ix) + dx * image(iy, ix + 1)) +
++         dy * ((1 - dx) * image(iy + 1, ix) + dx * image(iy + 1, ix + 1));
++}
++} // namespace
++
++int main() {
++  TestCamera camera;
++  cv::Mat1f sharp(128, 128), blurred(128, 128);
++  for (int y = 0; y < sharp.rows; ++y)
++    for (int x = 0; x < sharp.cols; ++x)
++      sharp(y, x) = 127 + 32 * std::sin(0.26 * x + 0.09 * y) + 23 * std::cos(0.12 * x - 0.21 * y) +
++                    12 * std::sin(0.68 * y + 0.31 * x);
++
++  ov_core::CameraData data;
++  data.timestamp = 0.07;
++  data.exposure_seconds = 0.02;
++  for (int i = 0; i <= 20; ++i) {
++    ov_core::ImuData imu;
++    imu.timestamp = i * 0.005;
++    imu.wm = Eigen::Vector3d(0, 1.5, 0);
++    imu.am.setZero();
++    data.exposure_imu.push_back(imu);
++  }
++  for (int y = 0; y < blurred.rows; ++y) {
++    for (int x = 0; x < blurred.cols; ++x) {
++      float value = 0.0f;
++      for (int k = 0; k < 7; ++k) {
++        const double t = data.timestamp + data.exposure_seconds * (double(k) / 6.0 - 0.5);
++        Eigen::Matrix3d ref_to_t;
++        if (!ov_core::ExposurePatch::rotation_between(data, 0.02, t, ref_to_t))
++          return 1;
++        const Eigen::Vector3d src = ref_to_t.transpose() * Eigen::Vector3d((x - 64.0) / 120.0, (y - 64.0) / 120.0, 1);
++        value += bilinear(sharp, 64 + 120 * src.x() / src.z(), 64 + 120 * src.y() / src.z());
++      }
++      blurred(y, x) = value / 7.0f;
++    }
++  }
++
++  const cv::Point2f reference_point(75, 70);
++  ov_core::ExposurePatch::Reference reference;
++  if (!ov_core::ExposurePatch::make_reference(sharp, reference_point, 0.02, reference))
++    return 2;
++  Eigen::Matrix3d ref_to_mid;
++  if (!ov_core::ExposurePatch::rotation_between(data, 0.02, data.timestamp, ref_to_mid))
++    return 3;
++  const Eigen::Vector3d midpoint_ray = ref_to_mid * Eigen::Vector3d((reference_point.x - 64) / 120.0,
++                                                                     (reference_point.y - 64) / 120.0, 1);
++  const cv::Point2f truth(64 + 120 * midpoint_ray.x() / midpoint_ray.z(),
++                          64 + 120 * midpoint_ray.y() / midpoint_ray.z());
++  cv::Point2f estimate(truth.x + 0.35f, truth.y - 0.25f);
++  Eigen::Matrix2d covariance;
++  const bool valid = ov_core::ExposurePatch::refine(blurred, camera, data, reference, estimate, covariance);
++  const double error = cv::norm(estimate - truth);
++  std::cout << "fit=" << valid << " midpoint error=" << error << " px, covariance=" << covariance << '\n';
++  return valid && error < 0.45 && covariance.selfadjointView<Eigen::Lower>().eigenvalues().minCoeff() > 0 ? 0 : 4;
++}
+diff --git a/ov_core/src/track/ExposurePatch.cpp b/ov_core/src/track/ExposurePatch.cpp
+new file mode 100644
+index 0000000..6e80cf6
+--- /dev/null
++++ b/ov_core/src/track/ExposurePatch.cpp
+@@ -0,0 +1,225 @@
++#include "ExposurePatch.h"
++
++#include "cam/CamBase.h"
++
++#include <Eigen/Geometry>
++#include <algorithm>
++#include <array>
++#include <cmath>
++
++using namespace ov_core;
++
++namespace {
++constexpr int kReferenceSize = 41;
++constexpr int kPatchRadius = 5;
++constexpr int kSamples = 7;
++
++bool bilinear(const cv::Mat1f &img, double x, double y, double &value) {
++  if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0 || x >= img.cols - 1 || y >= img.rows - 1)
++    return false;
++  const int ix = static_cast<int>(x), iy = static_cast<int>(y);
++  const double dx = x - ix, dy = y - iy;
++  value = (1 - dy) * ((1 - dx) * img(iy, ix) + dx * img(iy, ix + 1)) +
++          dy * ((1 - dx) * img(iy + 1, ix) + dx * img(iy + 1, ix + 1));
++  return true;
++}
++
++Eigen::Vector3d ray(CamBase &camera, const Eigen::Vector2d &p) {
++  const Eigen::Vector2d norm = camera.undistort_d(p);
++  return Eigen::Vector3d(norm.x(), norm.y(), 1.0);
++}
++
++bool project(CamBase &camera, const Eigen::Vector3d &r, Eigen::Vector2d &p) {
++  if (r.z() <= 1e-6 || !r.allFinite())
++    return false;
++  p = camera.distort_d(r.head<2>() / r.z());
++  return p.allFinite();
++}
++
++struct Motion {
++  Eigen::Matrix3d ref_to_mid;
++  std::array<Eigen::Matrix3d, kSamples> ref_to_sample;
++};
++
++bool model(const cv::Mat1f &image, CamBase &camera, const ExposurePatch::Reference &ref, const Motion &motion,
++           cv::Point2f point, Eigen::VectorXd &residual, double &cost) {
++  constexpr int n = (2 * kPatchRadius + 1) * (2 * kPatchRadius + 1);
++  Eigen::VectorXd predicted(n), observed(n);
++  const Eigen::Vector2d midpoint(point.x, point.y);
++  Eigen::Vector2d center_ref;
++  if (!project(camera, motion.ref_to_mid.transpose() * ray(camera, midpoint), center_ref))
++    return false;
++  int index = 0;
++  for (int y = -kPatchRadius; y <= kPatchRadius; ++y) {
++    for (int x = -kPatchRadius; x <= kPatchRadius; ++x, ++index) {
++      const Eigen::Vector2d target(point.x + x, point.y + y);
++      double target_intensity;
++      if (!bilinear(image, target.x(), target.y(), target_intensity))
++        return false;
++      observed(index) = target_intensity;
++      double accum = 0;
++      for (const auto &ref_to_t : motion.ref_to_sample) {
++        Eigen::Vector2d src;
++        if (!project(camera, ref_to_t.transpose() * ray(camera, target), src))
++          return false;
++        double intensity;
++        // The KLT midpoint supplies the inter-frame translation. The rotation
++        // supplies the within-exposure deformation of the reference texture.
++        if (!bilinear(ref.pixels, (kReferenceSize - 1) * 0.5 + src.x() - center_ref.x(),
++                      (kReferenceSize - 1) * 0.5 + src.y() - center_ref.y(), intensity))
++          return false;
++        accum += intensity;
++      }
++      predicted(index) = accum / kSamples;
++    }
++  }
++  // Marginalize a per-patch affine brightness change; fit is still evaluated
++  // on the raw (non histogram-equalized) image.
++  const double mean_p = predicted.mean(), mean_o = observed.mean();
++  const Eigen::VectorXd centered_p = predicted.array() - mean_p;
++  const double var_p = centered_p.squaredNorm();
++  if (var_p < 100.0 * n)
++    return false;
++  const double gain = centered_p.dot((observed.array() - mean_o).matrix()) / var_p;
++  if (gain < 0.4 || gain > 2.5)
++    return false;
++  residual = observed - (gain * centered_p.array() + mean_o).matrix();
++  cost = residual.squaredNorm();
++  return std::isfinite(cost);
++}
++} // namespace
++
++bool ExposurePatch::rotation_between(const CameraData &data, double from, double to, Eigen::Matrix3d &rotation) {
++  const auto &samples = data.exposure_imu;
++  if (samples.size() < 2 || from + data.cam_to_imu_offset < samples.front().timestamp ||
++      to + data.cam_to_imu_offset > samples.back().timestamp || to < from)
++    return false;
++  rotation.setIdentity();
++  double time = from + data.cam_to_imu_offset;
++  const double end = to + data.cam_to_imu_offset;
++  auto it = std::upper_bound(samples.begin(), samples.end(), time,
++                             [](double value, const ImuData &sample) { return value < sample.timestamp; });
++  while (time < end - 1e-10 && it != samples.end()) {
++    const ImuData &a = *(it - 1), &b = *it;
++    const double step_end = std::min(end, b.timestamp);
++    if (b.timestamp - a.timestamp > 0.03 || step_end <= time)
++      return false;
++    const double alpha = (0.5 * (time + step_end) - a.timestamp) / (b.timestamp - a.timestamp);
++    const Eigen::Vector3d omega = data.R_ItoC * ((1 - alpha) * a.wm + alpha * b.wm - data.gyro_bias);
++    const double angle = omega.norm() * (step_end - time);
++    if (!std::isfinite(angle))
++      return false;
++    if (angle > 1e-12)
++      rotation = Eigen::AngleAxisd(-angle, omega.normalized()).toRotationMatrix() * rotation;
++    time = step_end;
++    if (time >= b.timestamp - 1e-10)
++      ++it;
++  }
++  return time >= end - 1e-9;
++}
++
++double ExposurePatch::streak_pixels(const CameraData &data, CamBase &camera, const cv::Point2f &point, double time,
++                                    double duration) {
++  Eigen::Matrix3d start_to_mid, start_to_end;
++  const double start = time - duration * 0.5;
++  if (duration <= 0 || !rotation_between(data, start, time, start_to_mid) ||
++      !rotation_between(data, start, time + duration * 0.5, start_to_end))
++    return -1.0;
++  Eigen::Vector2d p0, p1;
++  const Eigen::Vector3d midpoint_ray = ray(camera, Eigen::Vector2d(point.x, point.y));
++  if (!project(camera, start_to_mid.transpose() * midpoint_ray, p0) ||
++      !project(camera, start_to_end * start_to_mid.transpose() * midpoint_ray, p1))
++    return -1.0;
++  return (p1 - p0).norm();
++}
++
++bool ExposurePatch::make_reference(const cv::Mat1f &image, cv::Point2f point, double time, Reference &reference) {
++  const int half = (kReferenceSize - 1) / 2;
++  if (point.x < half + 1 || point.y < half + 1 || point.x >= image.cols - half - 1 ||
++      point.y >= image.rows - half - 1)
++    return false;
++  Reference candidate;
++  cv::getRectSubPix(image, cv::Size(kReferenceSize, kReferenceSize), point, candidate.pixels);
++  cv::Scalar mean, sd;
++  cv::meanStdDev(candidate.pixels, mean, sd);
++  if (sd[0] < 12.0)
++    return false;
++  candidate.point = point;
++  candidate.time = time;
++  reference = std::move(candidate);
++  return true;
++}
++
++bool ExposurePatch::refine(const cv::Mat1f &image, CamBase &camera, const CameraData &data, const Reference &reference,
++                           cv::Point2f &point, Eigen::Matrix2d &covariance) {
++  if (data.exposure_seconds <= 0 || data.timestamp <= reference.time || data.timestamp - reference.time > 0.35)
++    return false;
++  Motion motion;
++  if (!rotation_between(data, reference.time, data.timestamp, motion.ref_to_mid))
++    return false;
++  for (int k = 0; k < kSamples; ++k) {
++    const double t = data.timestamp + data.exposure_seconds * (double(k) / (kSamples - 1) - 0.5);
++    if (!rotation_between(data, reference.time, t, motion.ref_to_sample[k]))
++      return false;
++  }
++  cv::Point2f estimate = point;
++  Eigen::Matrix2d hessian;
++  Eigen::VectorXd residual;
++  double cost = 0.0;
++  for (int iter = 0; iter < 6; ++iter) {
++    if (!model(image, camera, reference, motion, estimate, residual, cost))
++      return false;
++    Eigen::MatrixXd J(residual.size(), 2);
++    for (int axis = 0; axis < 2; ++axis) {
++      cv::Point2f plus = estimate, minus = estimate;
++      (axis == 0 ? plus.x : plus.y) += 0.15f;
++      (axis == 0 ? minus.x : minus.y) -= 0.15f;
++      Eigen::VectorXd rp, rm;
++      double cp, cm;
++      if (!model(image, camera, reference, motion, plus, rp, cp) ||
++          !model(image, camera, reference, motion, minus, rm, cm))
++        return false;
++      J.col(axis) = (rp - rm) / 0.3;
++    }
++    hessian = J.transpose() * J;
++    if (hessian.determinant() < 1e-5)
++      return false;
++    const Eigen::Vector2d delta = -(hessian + 1e-3 * Eigen::Matrix2d::Identity()).ldlt().solve(J.transpose() * residual);
++    if (!delta.allFinite() || delta.norm() > 2.0)
++      return false;
++    const cv::Point2f candidate(estimate.x + delta.x(), estimate.y + delta.y());
++    Eigen::VectorXd test;
++    double next_cost;
++    if (!model(image, camera, reference, motion, candidate, test, next_cost) || next_cost > cost * 1.01)
++      break;
++    estimate = candidate;
++    if (delta.norm() < 0.02)
++      break;
++  }
++  // Re-evaluate the curvature at the accepted position, not an earlier iterate.
++  if (!model(image, camera, reference, motion, estimate, residual, cost) || cost / residual.size() > 400.0)
++    return false;
++  Eigen::MatrixXd J(residual.size(), 2);
++  for (int axis = 0; axis < 2; ++axis) {
++    cv::Point2f plus = estimate, minus = estimate;
++    (axis == 0 ? plus.x : plus.y) += 0.15f;
++    (axis == 0 ? minus.x : minus.y) -= 0.15f;
++    Eigen::VectorXd rp, rm;
++    double cp, cm;
++    if (!model(image, camera, reference, motion, plus, rp, cp) ||
++        !model(image, camera, reference, motion, minus, rm, cm))
++      return false;
++    J.col(axis) = (rp - rm) / 0.3;
++  }
++  hessian = J.transpose() * J;
++  if (hessian.determinant() < 1e-5)
++    return false;
++  const double photometric_variance = std::max(9.0, cost / (residual.size() - 4));
++  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig(photometric_variance * hessian.inverse());
++  if (eig.info() != Eigen::Success || !eig.eigenvalues().allFinite() || eig.eigenvalues().maxCoeff() > 25.0)
++    return false;
++  // Keep a conservative pixel floor until empirical covariance calibration.
++  covariance = eig.eigenvectors() * eig.eigenvalues().cwiseMax(1.0).asDiagonal() * eig.eigenvectors().transpose();
++  point = estimate;
++  return true;
++}
+diff --git a/ov_core/src/track/ExposurePatch.h b/ov_core/src/track/ExposurePatch.h
+new file mode 100644
+index 0000000..1ea4433
+--- /dev/null
++++ b/ov_core/src/track/ExposurePatch.h
+@@ -0,0 +1,31 @@
++#ifndef OV_CORE_EXPOSURE_PATCH_H
++#define OV_CORE_EXPOSURE_PATCH_H
++
++#include <Eigen/Eigen>
++#include <opencv2/core.hpp>
++#include <vector>
++
++#include "utils/sensor_data.h"
++
++namespace ov_core {
++class CamBase;
++
++/// Rotation-only, finite-exposure patch matching. Coordinates and covariance are in raw pixels.
++class ExposurePatch {
++public:
++  struct Reference {
++    cv::Mat1f pixels; // 41 x 41, centered on the reference observation
++    cv::Point2f point;
++    double time = 0.0;
++  };
++
++  static bool rotation_between(const CameraData &data, double from, double to, Eigen::Matrix3d &rotation);
++  static double streak_pixels(const CameraData &data, CamBase &camera, const cv::Point2f &point, double time,
++                              double duration);
++  static bool make_reference(const cv::Mat1f &image, cv::Point2f point, double time, Reference &reference);
++  static bool refine(const cv::Mat1f &image, CamBase &camera, const CameraData &data, const Reference &reference,
++                     cv::Point2f &point, Eigen::Matrix2d &covariance);
++};
++} // namespace ov_core
++
++#endif
+diff --git a/ov_core/src/track/TrackKLT.cpp b/ov_core/src/track/TrackKLT.cpp
+index d2fe388..45695a5 100644
+--- a/ov_core/src/track/TrackKLT.cpp
++++ b/ov_core/src/track/TrackKLT.cpp
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "TrackKLT.h"
++#include "ExposurePatch.h"
+ 
+ #include "Grider_FAST.h"
+ #include "Grider_GRID.h"
+@@ -103,6 +104,10 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
+   cv::Mat img = img_curr.at(cam_id);
+   std::vector<cv::Mat> imgpyr = img_pyramid_curr.at(cam_id);
+   cv::Mat mask = message.masks.at(msg_id);
++  cv::Mat1f raw_image;
++  if (message.exposure_seconds > 0.0)
++    message.images.at(msg_id).convertTo(raw_image, CV_32F);
++  auto &references = sharp_references[cam_id];
+   rT2 = boost::posix_time::microsec_clock::local_time();
+ 
+   // If we didn't have any successful tracks last time, just extract this time
+@@ -119,6 +124,23 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
+     img_mask_last[cam_id] = mask;
+     pts_last[cam_id] = good_left;
+     ids_last[cam_id] = good_ids_left;
++    if (!raw_image.empty()) {
++      for (size_t i = 0; i < good_left.size(); ++i) {
++        const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), good_left[i].pt,
++                                                          message.timestamp, message.exposure_seconds);
++        if (blur >= 0.0 && blur < 0.75) {
++          ExposurePatch::Reference candidate;
++          if (ExposurePatch::make_reference(raw_image, good_left[i].pt, message.timestamp, candidate))
++            references[good_ids_left[i]] = std::move(candidate);
++        }
++      }
++      raw_last[cam_id] = raw_image;
++      last_timestamp[cam_id] = message.timestamp;
++      last_exposure_seconds[cam_id] = message.exposure_seconds;
++    } else {
++      raw_last.erase(cam_id);
++      last_timestamp.erase(cam_id);
++    }
+     return;
+   }
+ 
+@@ -128,6 +150,21 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
+   auto pts_left_old = pts_last[cam_id];
+   auto ids_left_old = ids_last[cam_id];
+   perform_detection_monocular(img_pyramid_last[cam_id], img_mask_last[cam_id], pts_left_old, ids_left_old);
++  // Detection may have added points in the previous image. Give them a sharp
++  // template before tracking them into this frame.
++  if (!raw_image.empty() && !raw_last[cam_id].empty() && last_timestamp.count(cam_id)) {
++    for (size_t i = 0; i < pts_left_old.size(); ++i) {
++      if (references.count(ids_left_old[i]))
++        continue;
++      const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), pts_left_old[i].pt,
++                                                        last_timestamp[cam_id], last_exposure_seconds[cam_id]);
++      if (blur >= 0.0 && blur < 0.75) {
++        ExposurePatch::Reference candidate;
++        if (ExposurePatch::make_reference(raw_last[cam_id], pts_left_old[i].pt, last_timestamp[cam_id], candidate))
++          references[ids_left_old[i]] = std::move(candidate);
++      }
++    }
++  }
+   rT3 = boost::posix_time::microsec_clock::local_time();
+ 
+   // Our return success masks, and predicted new features
+@@ -147,6 +184,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
+     img_mask_last[cam_id] = mask;
+     pts_last[cam_id].clear();
+     ids_last[cam_id].clear();
++    references.clear();
+     PRINT_ERROR(RED "[KLT-EXTRACTOR]: Failed to get enough points to do RANSAC, resetting.....\n" RESET);
+     return;
+   }
+@@ -173,9 +211,53 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
+   }
+ 
+   // Update our feature database, with theses new observations
++  size_t exposure_candidates = 0, exposure_refined = 0;
+   for (size_t i = 0; i < good_left.size(); i++) {
++    Eigen::Matrix2d covariance = Eigen::Matrix2d::Zero(); // default OpenVINS noise
++    if (!raw_image.empty()) {
++      const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), good_left[i].pt,
++                                                        message.timestamp, message.exposure_seconds);
++      if (blur >= 0.75) {
++        const double variance = std::min(25.0, std::max(4.0, 0.25 * blur * blur));
++        covariance = variance * Eigen::Matrix2d::Identity();
++      }
++      if (blur >= 0.75 && references.count(good_ids_left[i]) && !references.at(good_ids_left[i]).pixels.empty()) {
++        ++exposure_candidates;
++        // On fit failure, retain KLT's location with conservatively inflated
++        // noise. A poor patch match must never become a confident observation.
++        if (ExposurePatch::refine(raw_image, *camera_calib.at(cam_id), message, references.at(good_ids_left[i]),
++                                  good_left[i].pt, covariance))
++          ++exposure_refined;
++      }
++      if (blur >= 0.0 && blur < 0.75) {
++        ExposurePatch::Reference candidate;
++        if (ExposurePatch::make_reference(raw_image, good_left[i].pt, message.timestamp, candidate))
++          references[good_ids_left[i]] = std::move(candidate);
++      }
++    }
+     cv::Point2f npt_l = camera_calib.at(cam_id)->undistort_cv(good_left.at(i).pt);
+-    database->update_feature(good_ids_left.at(i), message.timestamp, cam_id, good_left.at(i).pt.x, good_left.at(i).pt.y, npt_l.x, npt_l.y);
++    database->update_feature(good_ids_left.at(i), message.timestamp, cam_id, good_left.at(i).pt.x, good_left.at(i).pt.y, npt_l.x,
++                             npt_l.y, covariance);
++  }
++  if (message.exposure_seconds > 0.0)
++    PRINT_DEBUG("[EXPOSURE]: cam%zu at %.6f: %zu candidates, %zu refined, %zu KLT observations\n", cam_id,
++                message.timestamp, exposure_candidates, exposure_refined, good_left.size());
++
++  // Ref/ID lifetime must follow the track lifetime, including failed RANSAC.
++  std::unordered_map<size_t, ExposurePatch::Reference> surviving;
++  for (const size_t id : good_ids_left) {
++    auto it = references.find(id);
++    if (it != references.end() && !it->second.pixels.empty())
++      surviving.emplace(id, std::move(it->second));
++  }
++  references = std::move(surviving);
++  if (!raw_image.empty()) {
++    raw_last[cam_id] = raw_image;
++    last_timestamp[cam_id] = message.timestamp;
++    last_exposure_seconds[cam_id] = message.exposure_seconds;
++  } else {
++    raw_last.erase(cam_id);
++    last_timestamp.erase(cam_id);
+   }
+ 
+   // Move forward in time
+diff --git a/ov_core/src/track/TrackKLT.h b/ov_core/src/track/TrackKLT.h
+index f3ed6ea..1f7942d 100644
+--- a/ov_core/src/track/TrackKLT.h
++++ b/ov_core/src/track/TrackKLT.h
+@@ -23,6 +23,7 @@
+ #define OV_CORE_TRACK_KLT_H
+ 
+ #include "TrackBase.h"
++#include "ExposurePatch.h"
+ 
+ namespace ov_core {
+ 
+@@ -147,6 +148,12 @@ protected:
+   std::map<size_t, std::vector<cv::Mat>> img_pyramid_last;
+   std::map<size_t, cv::Mat> img_curr;
+   std::map<size_t, std::vector<cv::Mat>> img_pyramid_curr;
++
++  // Sharp appearance templates for the rotation-only monocular exposure model.
++  std::map<size_t, std::unordered_map<size_t, ExposurePatch::Reference>> sharp_references;
++  std::map<size_t, cv::Mat1f> raw_last;
++  std::map<size_t, double> last_timestamp;
++  std::map<size_t, double> last_exposure_seconds;
+ };
+ 
+ } // namespace ov_core
+diff --git a/ov_core/src/utils/sensor_data.h b/ov_core/src/utils/sensor_data.h
+index 98811f6..b11c863 100644
+--- a/ov_core/src/utils/sensor_data.h
++++ b/ov_core/src/utils/sensor_data.h
+@@ -66,6 +66,17 @@ struct CameraData {
+   /// Tracking masks for each camera we have
+   std::vector<cv::Mat> masks;
+ 
++  /// Exposure duration in seconds (zero disables exposure-aware refinement).
++  double exposure_seconds = 0.0;
++
++  /// Gyro samples in IMU time, covering the reference frame and this exposure.
++  std::vector<ImuData> exposure_imu;
++
++  /// t_imu = t_camera + cam_to_imu_offset.
++  double cam_to_imu_offset = 0.0;
++  Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
++  Eigen::Matrix3d R_ItoC = Eigen::Matrix3d::Identity();
++
+   /// Sort function to allow for using of STL containers
+   bool operator<(const CameraData &other) const {
+     if (timestamp == other.timestamp) {
+@@ -80,4 +91,4 @@ struct CameraData {
+ 
+ } // namespace ov_core
+ 
+-#endif // OV_CORE_SENSOR_DATA_H
+\ No newline at end of file
++#endif // OV_CORE_SENSOR_DATA_H
+diff --git a/ov_msckf/launch/subscribe.launch.py b/ov_msckf/launch/subscribe.launch.py
+index 58b8874..b12642d 100644
+--- a/ov_msckf/launch/subscribe.launch.py
++++ b/ov_msckf/launch/subscribe.launch.py
+@@ -8,6 +8,7 @@ import os
+ import sys
+ 
+ launch_args = [
++    DeclareLaunchArgument(name="exposure_csv", default_value="", description="CSV of timestamp_ns,exposure_ns for exposure-aware mono tracking"),
+     DeclareLaunchArgument(name="namespace", default_value="ov_msckf", description="namespace"),
+     DeclareLaunchArgument(
+         name="ov_enable", default_value="true", description="enable OpenVINS node"
+@@ -86,6 +87,7 @@ def launch_setup(context):
+             {"max_cameras": LaunchConfiguration("max_cameras")},
+             {"save_total_state": LaunchConfiguration("save_total_state")},
+             {"config_path": config_path},
++            {"exposure_csv": LaunchConfiguration("exposure_csv")},
+         ],
+     )
+ 
+diff --git a/ov_msckf/src/ros/ROS2Visualizer.cpp b/ov_msckf/src/ros/ROS2Visualizer.cpp
+index e91cd74..a3a7738 100644
+--- a/ov_msckf/src/ros/ROS2Visualizer.cpp
++++ b/ov_msckf/src/ros/ROS2Visualizer.cpp
+@@ -31,6 +31,9 @@
+ #include "utils/print.h"
+ #include "utils/sensor_data.h"
+ 
++#include <cmath>
++#include <stdexcept>
++
+ using namespace ov_core;
+ using namespace ov_type;
+ using namespace ov_msckf;
+@@ -165,6 +168,32 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
+   // We need a valid parser
+   assert(parser != nullptr);
+ 
++  // Image messages do not carry exposure duration. The CSV keeps the exact
++  // integer nanosecond header stamps across ROS1 -> ROS2 bag conversion.
++  if (!_node->has_parameter("exposure_csv"))
++    _node->declare_parameter<std::string>("exposure_csv", "");
++  const std::string exposure_csv = _node->get_parameter("exposure_csv").as_string();
++  if (!exposure_csv.empty()) {
++    std::ifstream file(exposure_csv);
++    if (!file)
++      throw std::runtime_error("Cannot open exposure_csv: " + exposure_csv);
++    std::string line;
++    while (std::getline(file, line)) {
++      if (line.empty() || line[0] == '#' || line.find("timestamp_ns") == 0)
++        continue;
++      const auto comma = line.find(',');
++      if (comma == std::string::npos)
++        throw std::runtime_error("Malformed exposure CSV row: " + line);
++      const int64_t stamp = std::stoll(line.substr(0, comma));
++      const double duration = std::stod(line.substr(comma + 1)) * 1e-9;
++      if (!std::isfinite(duration) || duration <= 0.0 || duration > 0.05)
++        throw std::runtime_error("Invalid exposure duration in CSV: " + line);
++      if (!exposure_seconds_by_stamp.emplace(stamp, duration).second)
++        throw std::runtime_error("Duplicate timestamp in exposure CSV: " + line);
++    }
++    PRINT_INFO("[EXPOSURE]: loaded %zu durations from %s\n", exposure_seconds_by_stamp.size(), exposure_csv.c_str());
++  }
++
+   // Create imu subscriber (handle legacy ros param info)
+   std::string topic_imu;
+   _node->declare_parameter<std::string>("topic_imu", "/imu0");
+@@ -443,6 +472,13 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
+   message.wm << msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z;
+   message.am << msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z;
+ 
++  if (!exposure_seconds_by_stamp.empty()) {
++    std::lock_guard<std::mutex> lck(camera_queue_mtx);
++    exposure_imu_buffer.push_back(message);
++    while (exposure_imu_buffer.size() > 2 && exposure_imu_buffer.at(1).timestamp < message.timestamp - 1.0)
++      exposure_imu_buffer.pop_front();
++  }
++
+   // send it to our VIO system
+   _app->feed_measurement_imu(message);
+   visualize_odometry(message.timestamp);
+@@ -472,9 +508,18 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
+       // Loop through our queue and see if we are able to process any of our camera measurements
+       // We are able to process if we have at least one IMU measurement greater than the camera time
+       double timestamp_imu_inC = message.timestamp - _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
+-      while (!camera_queue.empty() && camera_queue.at(0).timestamp < timestamp_imu_inC) {
++      while (!camera_queue.empty() &&
++             camera_queue.at(0).timestamp + 0.5 * camera_queue.at(0).exposure_seconds < timestamp_imu_inC) {
+         auto rT0_1 = boost::posix_time::microsec_clock::local_time();
+         double update_dt = 100.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
++        if (camera_queue.front().exposure_seconds > 0.0 && exposure_imu_buffer.size() >= 2) {
++          auto &camera = camera_queue.front();
++          camera.exposure_imu.assign(exposure_imu_buffer.begin(), exposure_imu_buffer.end());
++          const auto state = _app->get_state();
++          camera.cam_to_imu_offset = state->_calib_dt_CAMtoIMU->value()(0);
++          camera.gyro_bias = state->_imu->bias_g();
++          camera.R_ItoC = state->_calib_IMUtoCAM.at(camera.sensor_ids.at(0))->Rot();
++        }
+         _app->feed_measurement_camera(camera_queue.at(0));
+         visualize();
+         camera_queue.pop_front();
+@@ -517,6 +562,14 @@ void ROS2Visualizer::callback_monocular(const sensor_msgs::msg::Image::SharedPtr
+   // Create the measurement
+   ov_core::CameraData message;
+   message.timestamp = cv_ptr->header.stamp.sec + cv_ptr->header.stamp.nanosec * 1e-9;
++  const int64_t image_stamp_ns = static_cast<int64_t>(cv_ptr->header.stamp.sec) * 1000000000LL + cv_ptr->header.stamp.nanosec;
++  const auto duration = exposure_seconds_by_stamp.find(image_stamp_ns);
++  if (duration != exposure_seconds_by_stamp.end()) {
++    message.exposure_seconds = duration->second;
++    ++exposure_frames_matched;
++  }
++  if (!exposure_seconds_by_stamp.empty() && ++exposure_frames_seen == 50 && exposure_frames_matched == 0)
++    PRINT_WARNING("[EXPOSURE]: no image stamps matched the first 50 CSV lookups; check the original image.header.stamp\n");
+   message.sensor_ids.push_back(cam_id0);
+   message.images.push_back(cv_ptr->image.clone());
+ 
+diff --git a/ov_msckf/src/ros/ROS2Visualizer.h b/ov_msckf/src/ros/ROS2Visualizer.h
+index a737f80..7f52c9d 100644
+--- a/ov_msckf/src/ros/ROS2Visualizer.h
++++ b/ov_msckf/src/ros/ROS2Visualizer.h
+@@ -46,6 +46,8 @@
+ #include <tf2_ros/transform_broadcaster.h>
+ 
+ #include <atomic>
++#include <cstdint>
++#include <deque>
+ #include <fstream>
+ #include <memory>
+ #include <mutex>
+@@ -54,6 +56,7 @@
+ #include <boost/date_time/posix_time/posix_time.hpp>
+ #include <boost/filesystem.hpp>
+ #include <cv_bridge/cv_bridge.h>
++#include "utils/sensor_data.h"
+ 
+ namespace ov_core {
+ class YamlParser;
+@@ -188,6 +191,11 @@ protected:
+   std::deque<ov_core::CameraData> camera_queue;
+   std::mutex camera_queue_mtx;
+ 
++  /// A timestamp-keyed sidecar avoids losing exposure metadata when converting ROS bags.
++  std::map<int64_t, double> exposure_seconds_by_stamp;
++  std::deque<ov_core::ImuData> exposure_imu_buffer;
++  std::atomic<size_t> exposure_frames_seen{0}, exposure_frames_matched{0};
++
+   // Last camera message timestamps we have received (mapped by cam id)
+   std::map<int, double> camera_last_timestamp;
+ 
+diff --git a/ov_msckf/src/update/UpdaterMSCKF.cpp b/ov_msckf/src/update/UpdaterMSCKF.cpp
+index 9a00ade..5d4554d 100644
+--- a/ov_msckf/src/update/UpdaterMSCKF.cpp
++++ b/ov_msckf/src/update/UpdaterMSCKF.cpp
+@@ -202,13 +202,38 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
+     // Get the Jacobian for this feature
+     UpdaterHelper::get_feature_jacobian_full(state, feat, H_f, H_x, res, Hx_order);
+ 
++    // Each pair of rows describes one raw pixel observation. Whiten BEFORE
++    // eliminating the landmark: the existing nullspace/compression routines
++    // assume isotropic noise and do not carry a general covariance matrix.
++    int row = 0;
++    for (const auto &pair : feat.timestamps) {
++      const auto cov_it = (*it2)->uv_covariances.find(pair.first);
++      for (size_t k = 0; k < pair.second.size(); ++k, row += 2) {
++        Eigen::Matrix2d cov = _options.sigma_pix_sq * Eigen::Matrix2d::Identity();
++        if (cov_it != (*it2)->uv_covariances.end() && k < cov_it->second.size() &&
++            cov_it->second[k].allFinite() && cov_it->second[k].diagonal().minCoeff() > 0.0) {
++          cov = cov_it->second[k];
++        }
++        const Eigen::LLT<Eigen::Matrix2d> llt(cov);
++        if (llt.info() != Eigen::Success) {
++          cov = _options.sigma_pix_sq * Eigen::Matrix2d::Identity();
++        }
++        const Eigen::Matrix2d L = cov.llt().matrixL();
++        const Eigen::Matrix2d W = L.triangularView<Eigen::Lower>().solve(Eigen::Matrix2d::Identity());
++        res.segment<2>(row) = (W * res.segment<2>(row)).eval();
++        H_f.middleRows(row, 2) = (W * H_f.middleRows(row, 2)).eval();
++        H_x.middleRows(row, 2) = (W * H_x.middleRows(row, 2)).eval();
++      }
++    }
++    assert(row == res.rows());
++
+     // Nullspace project
+     UpdaterHelper::nullspace_project_inplace(H_f, H_x, res);
+ 
+     /// Chi2 distance check
+     Eigen::MatrixXd P_marg = StateHelper::get_marginal_covariance(state, Hx_order);
+     Eigen::MatrixXd S = H_x * P_marg * H_x.transpose();
+-    S.diagonal() += _options.sigma_pix_sq * Eigen::VectorXd::Ones(S.rows());
++    S.diagonal().array() += 1.0;
+     double chi2 = res.dot(S.llt().solve(res));
+ 
+     // Get our threshold (we precompute up to 500 but handle the case that it is more)
+@@ -278,8 +303,8 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
+   }
+   rT4 = boost::posix_time::microsec_clock::local_time();
+ 
+-  // Our noise is isotropic, so make it here after our compression
+-  Eigen::MatrixXd R_big = _options.sigma_pix_sq * Eigen::MatrixXd::Identity(res_big.rows(), res_big.rows());
++  // Whitening makes the noise identity even after orthogonal compression.
++  Eigen::MatrixXd R_big = Eigen::MatrixXd::Identity(res_big.rows(), res_big.rows());
+ 
+   // 6. With all good features update the state
+   StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);
+-- 
+2.51.1
+

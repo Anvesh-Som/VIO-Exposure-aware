@@ -1,6 +1,7 @@
 #include "ExposurePatch.h"
 
 #include "cam/CamBase.h"
+#include "cam/CamEqui.h"
 
 #include <Eigen/Geometry>
 #include <algorithm>
@@ -13,6 +14,7 @@ namespace {
 constexpr int kReferenceSize = 41;
 constexpr int kPatchRadius = 5;
 constexpr int kSamples = 7;
+constexpr int kPatchPixels = (2 * kPatchRadius + 1) * (2 * kPatchRadius + 1);
 
 bool bilinear(const cv::Mat1f &img, double x, double y, double &value) {
   if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0 || x >= img.cols - 1 || y >= img.rows - 1)
@@ -41,18 +43,71 @@ struct Motion {
   std::array<Eigen::Matrix3d, kSamples> ref_to_sample;
 };
 
-bool model(const cv::Mat1f &image, CamBase &camera, const ExposurePatch::Reference &ref, const Motion &motion,
-           cv::Point2f point, Eigen::VectorXd &residual, double &cost) {
-  constexpr int n = (2 * kPatchRadius + 1) * (2 * kPatchRadius + 1);
+// Cache calibration once per fit. CamBase's scalar interfaces create OpenCV
+// matrices and copy dynamic Eigen calibration vectors for each pixel.
+struct PatchCamera {
+  CamBase &base;
+  bool equidistant;
+  cv::Matx33d K;
+  cv::Vec4d D;
+  explicit PatchCamera(CamBase &camera)
+      : base(camera), equidistant(dynamic_cast<CamEqui *>(&camera) != nullptr), K(camera.get_K()), D(camera.get_D()) {}
+};
+
+void patch_rays(const PatchCamera &camera, const std::array<Eigen::Vector2d, kPatchPixels + 1> &pixels,
+                std::array<Eigen::Vector3d, kPatchPixels + 1> &rays) {
+  if (camera.equidistant) {
+    std::array<cv::Point2f, kPatchPixels + 1> input, normalized;
+    for (size_t i = 0; i < pixels.size(); ++i)
+      input[i] = cv::Point2f(static_cast<float>(pixels[i].x()), static_cast<float>(pixels[i].y()));
+    cv::Mat src(kPatchPixels + 1, 1, CV_32FC2, input.data());
+    cv::Mat dst(kPatchPixels + 1, 1, CV_32FC2, normalized.data());
+    cv::fisheye::undistortPoints(src, dst, camera.K, camera.D);
+    for (size_t i = 0; i < pixels.size(); ++i)
+      rays[i] = Eigen::Vector3d(normalized[i].x, normalized[i].y, 1.0);
+  } else {
+    for (size_t i = 0; i < pixels.size(); ++i)
+      rays[i] = ray(camera.base, pixels[i]);
+  }
+}
+
+bool project(const PatchCamera &camera, const Eigen::Vector3d &r, Eigen::Vector2d &p) {
+  if (!camera.equidistant)
+    return project(camera.base, r, p);
+  if (r.z() <= 1e-6 || !r.allFinite())
+    return false;
+  // Preserve the float normalized coordinates used by CamBase::distort_d.
+  const float x = static_cast<float>(r.x() / r.z()), y = static_cast<float>(r.y() / r.z());
+  const double radius = std::sqrt(x * x + y * y);
+  const double theta = std::atan(radius), theta2 = theta * theta;
+  const double theta_d = theta * (1.0 + theta2 * (camera.D[0] + theta2 *
+                          (camera.D[1] + theta2 * (camera.D[2] + theta2 * camera.D[3]))));
+  const double scale = radius > 1e-8 ? theta_d / radius : 1.0;
+  p.x() = static_cast<float>(camera.K(0, 0) * (x * scale) + camera.K(0, 2));
+  p.y() = static_cast<float>(camera.K(1, 1) * (y * scale) + camera.K(1, 2));
+  return p.allFinite();
+}
+
+bool model(const cv::Mat1f &image, const PatchCamera &camera, const ExposurePatch::Reference &ref, const Motion &motion,
+           cv::Point2f point, Eigen::VectorXd &residual, double &cost,
+           cv::Mat1f *predicted_patch = nullptr, cv::Mat1f *observed_patch = nullptr) {
+  constexpr int n = kPatchPixels;
   Eigen::VectorXd predicted(n), observed(n);
-  const Eigen::Vector2d midpoint(point.x, point.y);
+  std::array<Eigen::Vector2d, n + 1> pixels;
+  std::array<Eigen::Vector3d, n + 1> rays;
+  int pixel_index = 0;
+  for (int y = -kPatchRadius; y <= kPatchRadius; ++y)
+    for (int x = -kPatchRadius; x <= kPatchRadius; ++x)
+      pixels[pixel_index++] = Eigen::Vector2d(point.x + x, point.y + y);
+  pixels[n] = Eigen::Vector2d(point.x, point.y);
+  patch_rays(camera, pixels, rays);
   Eigen::Vector2d center_ref;
-  if (!project(camera, motion.ref_to_mid.transpose() * ray(camera, midpoint), center_ref))
+  if (!project(camera, motion.ref_to_mid.transpose() * rays[n], center_ref))
     return false;
   int index = 0;
   for (int y = -kPatchRadius; y <= kPatchRadius; ++y) {
     for (int x = -kPatchRadius; x <= kPatchRadius; ++x, ++index) {
-      const Eigen::Vector2d target(point.x + x, point.y + y);
+      const Eigen::Vector2d &target = pixels[index];
       double target_intensity;
       if (!bilinear(image, target.x(), target.y(), target_intensity))
         return false;
@@ -60,7 +115,7 @@ bool model(const cv::Mat1f &image, CamBase &camera, const ExposurePatch::Referen
       double accum = 0;
       for (const auto &ref_to_t : motion.ref_to_sample) {
         Eigen::Vector2d src;
-        if (!project(camera, ref_to_t.transpose() * ray(camera, target), src))
+        if (!project(camera, ref_to_t.transpose() * rays[index], src))
           return false;
         double intensity;
         // The KLT midpoint supplies the inter-frame translation. The rotation
@@ -84,6 +139,16 @@ bool model(const cv::Mat1f &image, CamBase &camera, const ExposurePatch::Referen
   if (gain < 0.4 || gain > 2.5)
     return false;
   residual = observed - (gain * centered_p.array() + mean_o).matrix();
+  if (predicted_patch && observed_patch) {
+    predicted_patch->create(2 * kPatchRadius + 1, 2 * kPatchRadius + 1);
+    observed_patch->create(2 * kPatchRadius + 1, 2 * kPatchRadius + 1);
+    for (int i = 0; i < n; ++i) {
+      (*predicted_patch)(i / (2 * kPatchRadius + 1), i % (2 * kPatchRadius + 1)) =
+          static_cast<float>(gain * centered_p(i) + mean_o);
+      (*observed_patch)(i / (2 * kPatchRadius + 1), i % (2 * kPatchRadius + 1)) =
+          static_cast<float>(observed(i));
+    }
+  }
   cost = residual.squaredNorm();
   return std::isfinite(cost);
 }
@@ -151,24 +216,34 @@ bool ExposurePatch::make_reference(const cv::Mat1f &image, cv::Point2f point, do
 }
 
 bool ExposurePatch::refine(const cv::Mat1f &image, CamBase &camera, const CameraData &data, const Reference &reference,
-                           cv::Point2f &point, Eigen::Matrix2d &covariance) {
+                           cv::Point2f &point, Eigen::Matrix2d &covariance, Diagnostics *debug) {
+  if (debug) *debug = Diagnostics();
+  auto fail = [debug](const char *reason) { if (debug) debug->reason = reason; return false; };
   if (data.exposure_seconds <= 0 || data.timestamp <= reference.time || data.timestamp - reference.time > 0.35)
-    return false;
+    return fail("reference_age_or_exposure");
   Motion motion;
   if (!rotation_between(data, reference.time, data.timestamp, motion.ref_to_mid))
-    return false;
+    return fail("imu_reference_to_mid");
   for (int k = 0; k < kSamples; ++k) {
     const double t = data.timestamp + data.exposure_seconds * (double(k) / (kSamples - 1) - 0.5);
     if (!rotation_between(data, reference.time, t, motion.ref_to_sample[k]))
-      return false;
+      return fail("imu_reference_to_sample");
   }
   cv::Point2f estimate = point;
+  const PatchCamera patch_camera(camera);
   Eigen::Matrix2d hessian;
   Eigen::VectorXd residual;
   double cost = 0.0;
+  if (debug) {
+    Eigen::VectorXd initial_residual;
+    double initial_cost = -1.0;
+    if (model(image, patch_camera, reference, motion, estimate, initial_residual, initial_cost,
+              &debug->predicted_before, &debug->observed_before)) debug->cost_before = initial_cost;
+  }
   for (int iter = 0; iter < 6; ++iter) {
-    if (!model(image, camera, reference, motion, estimate, residual, cost))
-      return false;
+    if (debug) debug->iterations = iter + 1;
+    if (!model(image, patch_camera, reference, motion, estimate, residual, cost))
+      return fail("model");
     Eigen::MatrixXd J(residual.size(), 2);
     for (int axis = 0; axis < 2; ++axis) {
       cv::Point2f plus = estimate, minus = estimate;
@@ -176,29 +251,32 @@ bool ExposurePatch::refine(const cv::Mat1f &image, CamBase &camera, const Camera
       (axis == 0 ? minus.x : minus.y) -= 0.15f;
       Eigen::VectorXd rp, rm;
       double cp, cm;
-      if (!model(image, camera, reference, motion, plus, rp, cp) ||
-          !model(image, camera, reference, motion, minus, rm, cm))
-        return false;
+      if (!model(image, patch_camera, reference, motion, plus, rp, cp) ||
+          !model(image, patch_camera, reference, motion, minus, rm, cm))
+        return fail("finite_difference_model");
       J.col(axis) = (rp - rm) / 0.3;
     }
     hessian = J.transpose() * J;
     if (hessian.determinant() < 1e-5)
-      return false;
+      return fail("singular_hessian");
     const Eigen::Vector2d delta = -(hessian + 1e-3 * Eigen::Matrix2d::Identity()).ldlt().solve(J.transpose() * residual);
     if (!delta.allFinite() || delta.norm() > 2.0)
-      return false;
+      return fail("large_or_nonfinite_step");
     const cv::Point2f candidate(estimate.x + delta.x(), estimate.y + delta.y());
     Eigen::VectorXd test;
     double next_cost;
-    if (!model(image, camera, reference, motion, candidate, test, next_cost) || next_cost > cost * 1.01)
+    if (!model(image, patch_camera, reference, motion, candidate, test, next_cost) || next_cost > cost * 1.01)
       break;
     estimate = candidate;
     if (delta.norm() < 0.02)
       break;
   }
+  if (debug) debug->evaluated_point = estimate;
   // Re-evaluate the curvature at the accepted position, not an earlier iterate.
-  if (!model(image, camera, reference, motion, estimate, residual, cost) || cost / residual.size() > 400.0)
-    return false;
+  if (!model(image, patch_camera, reference, motion, estimate, residual, cost,
+             debug ? &debug->predicted_after : nullptr, debug ? &debug->observed_after : nullptr) ||
+      cost / residual.size() > 400.0)
+    return fail("final_model_or_photometric_error");
   Eigen::MatrixXd J(residual.size(), 2);
   for (int axis = 0; axis < 2; ++axis) {
     cv::Point2f plus = estimate, minus = estimate;
@@ -206,18 +284,23 @@ bool ExposurePatch::refine(const cv::Mat1f &image, CamBase &camera, const Camera
     (axis == 0 ? minus.x : minus.y) -= 0.15f;
     Eigen::VectorXd rp, rm;
     double cp, cm;
-    if (!model(image, camera, reference, motion, plus, rp, cp) ||
-        !model(image, camera, reference, motion, minus, rm, cm))
-      return false;
+    if (!model(image, patch_camera, reference, motion, plus, rp, cp) ||
+        !model(image, patch_camera, reference, motion, minus, rm, cm))
+      return fail("final_finite_difference_model");
     J.col(axis) = (rp - rm) / 0.3;
   }
   hessian = J.transpose() * J;
   if (hessian.determinant() < 1e-5)
-    return false;
+    return fail("final_singular_hessian");
   const double photometric_variance = std::max(9.0, cost / (residual.size() - 4));
+  if (debug) {
+    debug->raw_covariance = photometric_variance * hessian.inverse();
+    debug->cost_after = cost;
+  }
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig(photometric_variance * hessian.inverse());
   if (eig.info() != Eigen::Success || !eig.eigenvalues().allFinite() || eig.eigenvalues().maxCoeff() > 25.0)
-    return false;
+    return fail("invalid_or_large_covariance");
+  if (debug) debug->reason = "success";
   // Keep a conservative pixel floor until empirical covariance calibration.
   covariance = eig.eigenvectors() * eig.eigenvalues().cwiseMax(1.0).asDiagonal() * eig.eigenvectors().transpose();
   point = estimate;

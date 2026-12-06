@@ -123,6 +123,9 @@ public:
                        int cam_id1);
 
 protected:
+  void process_camera_queue(double timestamp);
+  std::atomic<double> latest_imu_timestamp{-1.0};
+
   /// Publish the current state
   void publish_state();
 
