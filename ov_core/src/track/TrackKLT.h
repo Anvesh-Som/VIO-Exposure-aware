@@ -134,6 +134,11 @@ protected:
                         std::vector<cv::KeyPoint> &pts1, size_t id0, size_t id1, std::vector<uchar> &mask_out,
                         const std::map<size_t, std::pair<cv::Mat1f, cv::Mat1f>> &kernels = {});
 
+  /// Search the points that KLT lost (mask 0) again in the same frame and set their mask to 1 if every check passes.
+  /// Start = gyro rotation + median offset of the 8 nearest KLT inliers; match on patches blurred with each other's kernel.
+  void relink(const CameraData &message, size_t cam_id, const cv::Mat &img0, const cv::Mat &img1, const std::vector<cv::KeyPoint> &kpts0,
+              std::vector<cv::KeyPoint> &kpts1, std::vector<uchar> &mask);
+
   // Parameters for our FAST grid detector
   int threshold;
   int grid_x;
@@ -144,6 +149,7 @@ protected:
 
   // How many pyramid levels to track
   int pyr_levels = 5;
+  cv::Matx33d stereo_essential = cv::Matx33d::zeros(); // CameraData::E_LtoR of the current message
   cv::Size win_size = cv::Size(15, 15);
 
   // Last set of image pyramids

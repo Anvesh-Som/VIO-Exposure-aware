@@ -1,4 +1,5 @@
 #include "ExposurePatch.h"
+#include <stdexcept>
 
 #include "cam/CamBase.h"
 #include "cam/CamEqui.h"
@@ -200,7 +201,8 @@ double ExposurePatch::streak_pixels(const CameraData &data, CamBase &camera, con
 
 cv::Point2f ExposurePatch::rotate_pixel(const CameraData &data, CamBase &camera, const cv::Point2f &point, double from, double to) {
   Eigen::Matrix3d R; // rays at the earlier time -> rays at the later time
-  rotation_between(data, std::min(from, to), std::max(from, to), R);
+  if (!rotation_between(data, std::min(from, to), std::max(from, to), R))
+    throw std::runtime_error("rotate_pixel: no IMU coverage");
   if (to < from)
     R.transposeInPlace();
   Eigen::Vector2d p(point.x, point.y);

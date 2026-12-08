@@ -169,7 +169,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   size_t ct_meas = 0;
 
   // OV_GATE_DUMP=<file>: everything the chi2 gate sees, as doubles (read by research/loo_gate.py). Per update: -1, time, number of clones,
-  // {time, id, q_GtoI, p_IinG} per clone, N, P (N x N). Per track: -2, feature id, rows, cols, chi2, threshold, state id of each column, H, r (whitened).
+  // {time, id, q_GtoI, p_IinG} per clone, N, P (N x N). Per track: -2, feature id, rows, cols, chi2, threshold, state id of each column, H, r (whitened); -3, feature id, p_FinG.
   static FILE *dump = std::getenv("OV_GATE_DUMP") ? std::fopen(std::getenv("OV_GATE_DUMP"), "wb") : nullptr;
   auto put = [&](const Eigen::MatrixXd &m) { std::fwrite(m.data(), sizeof(double), m.size(), dump); };
   auto num = [&](double v) { std::fwrite(&v, sizeof(double), 1, dump); };
@@ -220,6 +220,8 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
     // OV_EXPOSURE_SPLIT=gate: per-observation R only in the chi2 gate, configured R in the update. weight: the other way round.
     static const std::string split = std::getenv("OV_EXPOSURE_SPLIT") ? std::getenv("OV_EXPOSURE_SPLIT") : "";
+    if (!split.empty() && split != "gate" && split != "weight")
+      throw std::invalid_argument("OV_EXPOSURE_SPLIT must be gate or weight");
     Eigen::MatrixXd H_f0 = H_f / _options.sigma_pix, H_x0 = H_x / _options.sigma_pix;
     Eigen::VectorXd res0 = res / _options.sigma_pix;
 
@@ -292,6 +294,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
         for (int i = 0; i < var->size(); ++i)
           num(var->id() + i);
       put(H_x), put(res);
+      num(-3), num(feat.featid), put(feat.p_FinG);
     }
 
     // Check if we should delete or not

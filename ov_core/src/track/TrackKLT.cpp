@@ -199,6 +199,8 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
 
   // Lets track temporally
   perform_matching(img_pyramid_last[cam_id], imgpyr, pts_left_old, pts_left_new, cam_id, cam_id, mask_ll, kernels);
+  if (control_mode == ExposureControl::Mode::Relink && !raw_image.empty() && last_timestamp.count(cam_id))
+    relink(message, cam_id, img_last[cam_id], img, pts_left_old, pts_left_new, mask_ll);
   assert(pts_left_new.size() == ids_left_old.size());
   rT4 = boost::posix_time::microsec_clock::local_time();
 
@@ -330,6 +332,12 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
 }
 
 void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t msg_id_right) {
+
+  const auto control_mode = ExposureControl::mode();
+  if ((control_mode != ExposureControl::Mode::Baseline && control_mode != ExposureControl::Mode::Isotropic) || std::getenv("OV_FAST_ACTIVE"))
+    if (message.exposure_seconds > 0.0)
+      throw std::invalid_argument("stereo supports only OV_EXPOSURE_CONTROL=baseline or isotropic, without OV_FAST_ACTIVE");
+  stereo_essential = message.E_LtoR;
 
   // Lock this data feed for this camera
   size_t cam_id_left = message.sensor_ids.at(msg_id_left);
@@ -483,16 +491,30 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
     }
   }
 
-  // Update our feature database, with theses new observations
-  for (size_t i = 0; i < good_left.size(); i++) {
-    cv::Point2f npt_l = camera_calib.at(cam_id_left)->undistort_cv(good_left.at(i).pt);
-    database->update_feature(good_ids_left.at(i), message.timestamp, cam_id_left, good_left.at(i).pt.x, good_left.at(i).pt.y, npt_l.x,
-                             npt_l.y);
-  }
-  for (size_t i = 0; i < good_right.size(); i++) {
-    cv::Point2f npt_r = camera_calib.at(cam_id_right)->undistort_cv(good_right.at(i).pt);
-    database->update_feature(good_ids_right.at(i), message.timestamp, cam_id_right, good_right.at(i).pt.x, good_right.at(i).pt.y, npt_r.x,
-                             npt_r.y);
+  // Update our feature database, with theses new observations. Both cameras share the exposure time (checked on TUM-VIE).
+  auto &debug_writer = ExposureDebug::instance();
+  std::set<std::string> debug_categories;
+  for (int side = 0; side < 2; side++) {
+    const size_t cam_id = side == 0 ? cam_id_left : cam_id_right;
+    const auto &good = side == 0 ? good_left : good_right;
+    const auto &good_ids = side == 0 ? good_ids_left : good_ids_right;
+    CameraData data = message;
+    if (side == 1)
+      data.R_ItoC = message.R_ItoC_right;
+    for (size_t i = 0; i < good.size(); i++) {
+      Eigen::Matrix2d covariance = Eigen::Matrix2d::Zero(); // default OpenVINS noise
+      if (message.exposure_seconds > 0.0) {
+        const double blur =
+            ExposurePatch::streak_pixels(data, *camera_calib.at(cam_id), good[i].pt, message.timestamp, message.exposure_seconds);
+        covariance = ExposureControl::fallback_covariance(control_mode, blur);
+        if (debug_writer.enabled())
+          debug_writer.observation(data, cam_id, good_ids[i], cv::Mat1f(), *camera_calib.at(cam_id), good[i].pt, good[i].pt, blur, covariance,
+                                   nullptr, false, false, ExposurePatch::Diagnostics(), false, debug_categories,
+                                   ExposureControl::name(control_mode));
+      }
+      cv::Point2f npt = camera_calib.at(cam_id)->undistort_cv(good[i].pt);
+      database->update_feature(good_ids[i], message.timestamp, cam_id, good[i].pt.x, good[i].pt.y, npt.x, npt.y, covariance);
+    }
   }
 
   // Move forward in time
@@ -801,6 +823,17 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
       cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0_new, pts1_new, mask, error, win_size, pyr_levels, term_crit,
                                cv::OPTFLOW_USE_INITIAL_FLOW);
 
+      // Pairs that contradict the calibration stay as left-only points
+      if (cv::norm(stereo_essential) > 0) {
+        for (size_t i = 0; i < pts0_new.size(); i++) {
+          const cv::Point2f a = camera_calib.at(cam_id_left)->undistort_cv(pts0_new[i]), b = camera_calib.at(cam_id_right)->undistort_cv(pts1_new[i]);
+          const cv::Vec3d line = stereo_essential * cv::Vec3d(a.x, a.y, 1);
+          const double focal = camera_calib.at(cam_id_right)->get_K()(0, 0);
+          if (focal * std::abs(line.dot(cv::Vec3d(b.x, b.y, 1))) > 2.0 * std::hypot(line[0], line[1]))
+            mask[i] = 0;
+        }
+      }
+
       // Loop through and record only ones that are valid
       for (size_t i = 0; i < pts0_new.size(); i++) {
 
@@ -954,6 +987,96 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
       grid_2d_close1.at<uint8_t>(y_grid, x_grid) = 255;
     }
   }
+}
+
+void TrackKLT::relink(const CameraData &message, size_t cam_id, const cv::Mat &img0, const cv::Mat &img1,
+                      const std::vector<cv::KeyPoint> &kpts0, std::vector<cv::KeyPoint> &kpts1, std::vector<uchar> &mask) {
+  CamBase &camera = *camera_calib.at(cam_id);
+  const double t0 = last_timestamp[cam_id], e0 = last_exposure_seconds[cam_id], t1 = message.timestamp, e1 = message.exposure_seconds;
+
+  // Inliers give the local offset (translation) and the epipolar geometry
+  std::vector<cv::Point2f> rotated(kpts0.size()), n0, n1;
+  std::vector<size_t> inliers;
+  for (size_t i = 0; i < mask.size(); i++) {
+    rotated[i] = ExposurePatch::rotate_pixel(message, camera, kpts0[i].pt, t0, t1);
+    if (mask[i]) {
+      inliers.push_back(i);
+      n0.push_back(camera.undistort_cv(kpts0[i].pt));
+      n1.push_back(camera.undistort_cv(kpts1[i].pt));
+    }
+  }
+  if (inliers.size() < 15)
+    return;
+  const double focal = camera.get_K()(0, 0);
+  const cv::Mat essential = cv::findEssentialMat(n0, n1, 1.0, cv::Point2d(0, 0), cv::RANSAC, 0.999, 0.7 / focal);
+  if (essential.rows != 3)
+    return;
+  const cv::Matx33d E = essential;
+
+  const std::vector<uchar> inlier_mask = mask;
+  const int half = 60;
+  const cv::Point2f mid(half, half);
+  const cv::TermCriteria term(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
+  auto inside = [&](const cv::Point2f &p) { return p.x >= 30 && p.y >= 30 && p.x <= img1.cols - 31 && p.y <= img1.rows - 31; };
+  size_t lost = 0, linked = 0;
+  for (size_t i = 0; i < mask.size(); i++) {
+    if (inlier_mask[i])
+      continue;
+    lost++;
+
+    // Predicted pixel
+    std::vector<std::pair<float, size_t>> near;
+    for (size_t j : inliers)
+      near.push_back({cv::norm(rotated[j] - rotated[i]), j});
+    std::sort(near.begin(), near.end());
+    std::vector<float> dx, dy;
+    for (int k = 0; k < 8; k++) {
+      const cv::Point2f d = kpts1[near[k].second].pt - rotated[near[k].second];
+      dx.push_back(d.x);
+      dy.push_back(d.y);
+    }
+    std::sort(dx.begin(), dx.end());
+    std::sort(dy.begin(), dy.end());
+    const cv::Point2f start = rotated[i] + 0.5f * cv::Point2f(dx[3] + dx[4], dy[3] + dy[4]);
+    if (!inside(start))
+      continue;
+
+    // Match forward and backward: less than 20 px from the prediction, closes to 1 px
+    const cv::Point2f c0(std::round(kpts0[i].pt.x), std::round(kpts0[i].pt.y)), c1(std::round(start.x), std::round(start.y));
+    cv::Mat patch0, patch1;
+    cv::getRectSubPix(img0, cv::Size(2 * half + 1, 2 * half + 1), c0, patch0);
+    cv::getRectSubPix(img1, cv::Size(2 * half + 1, 2 * half + 1), c1, patch1);
+    cv::filter2D(patch0, patch0, -1, ExposurePatch::blur_kernel(ExposurePatch::blur_path(message, camera, start, t1, e1)));
+    cv::filter2D(patch1, patch1, -1, ExposurePatch::blur_kernel(ExposurePatch::blur_path(message, camera, kpts0[i].pt, t0, e0)));
+    const std::vector<cv::Point2f> p0 = {kpts0[i].pt - c0 + mid};
+    std::vector<cv::Point2f> p1 = {start - c1 + mid};
+    const cv::Point2f p1_start = p1[0];
+    std::vector<uchar> ok;
+    std::vector<float> error;
+    cv::calcOpticalFlowPyrLK(patch0, patch1, p0, p1, ok, error, win_size, 3, term, cv::OPTFLOW_USE_INITIAL_FLOW);
+    if (!ok[0] || cv::norm(p1[0] - p1_start) > 20)
+      continue;
+    std::vector<cv::Point2f> back = {p0[0] + p1[0] - p1_start};
+    cv::calcOpticalFlowPyrLK(patch1, patch0, p1, back, ok, error, win_size, 3, term, cv::OPTFLOW_USE_INITIAL_FLOW);
+    if (!ok[0] || cv::norm(back[0] - p0[0]) > 1)
+      continue;
+
+    // Same appearance, and within 1 px (Sampson) of the epipolar geometry of the inliers
+    cv::Mat a, b, score;
+    cv::getRectSubPix(patch0, cv::Size(21, 21), p0[0], a, CV_32F);
+    cv::getRectSubPix(patch1, cv::Size(21, 21), p1[0], b, CV_32F);
+    cv::matchTemplate(a, b, score, cv::TM_CCOEFF_NORMED);
+    const cv::Point2f found = p1[0] - mid + c1;
+    const cv::Point2f u = camera.undistort_cv(kpts0[i].pt), v = camera.undistort_cv(found);
+    const cv::Vec3d x(u.x, u.y, 1), y(v.x, v.y, 1), l = E * x, m = E.t() * y;
+    const double sampson = focal * std::abs(y.dot(l)) / std::sqrt(l[0] * l[0] + l[1] * l[1] + m[0] * m[0] + m[1] * m[1]);
+    if (score.at<float>(0, 0) < 0.8 || sampson > 1 || !inside(found))
+      continue;
+    kpts1[i].pt = found;
+    mask[i] = 1;
+    linked++;
+  }
+  PRINT_INFO("[RELINK]: %.6f inliers %zu lost %zu linked %zu\n", t1, inliers.size(), lost, linked);
 }
 
 void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, std::vector<cv::KeyPoint> &kpts0,
