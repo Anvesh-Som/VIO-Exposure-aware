@@ -20,6 +20,7 @@
  */
 
 #include "UpdaterMSCKF.h"
+#include <cstdlib>
 
 #include "UpdaterHelper.h"
 #include "track/ExposureDebug.h"
@@ -203,6 +204,11 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     // Get the Jacobian for this feature
     UpdaterHelper::get_feature_jacobian_full(state, feat, H_f, H_x, res, Hx_order);
 
+    // OV_EXPOSURE_SPLIT=gate: per-observation R only in the chi2 gate, configured R in the update. weight: the other way round.
+    static const std::string split = std::getenv("OV_EXPOSURE_SPLIT") ? std::getenv("OV_EXPOSURE_SPLIT") : "";
+    Eigen::MatrixXd H_f0 = H_f / _options.sigma_pix, H_x0 = H_x / _options.sigma_pix;
+    Eigen::VectorXd res0 = res / _options.sigma_pix;
+
     // Each pair of rows describes one raw pixel observation. Whiten BEFORE
     // eliminating the landmark: the existing nullspace/compression routines
     // assume isotropic noise and do not carry a general covariance matrix.
@@ -239,6 +245,12 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
     // Nullspace project
     UpdaterHelper::nullspace_project_inplace(H_f, H_x, res);
+    if (!split.empty())
+      UpdaterHelper::nullspace_project_inplace(H_f0, H_x0, res0);
+    if (split == "weight") { // gate on the configured R; swapped back below
+      H_x.swap(H_x0);
+      res.swap(res0);
+    }
 
     /// Chi2 distance check
     Eigen::MatrixXd P_marg = StateHelper::get_marginal_covariance(state, Hx_order);
@@ -270,6 +282,11 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
       // ss << "res = " << std::endl << res.transpose() << std::endl;
       // PRINT_DEBUG(ss.str().c_str());
       continue;
+    }
+
+    if (!split.empty()) {
+      H_x.swap(H_x0);
+      res.swap(res0);
     }
 
     // We are good!!! Append to our large H vector
