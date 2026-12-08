@@ -983,38 +983,56 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
   const std::vector<cv::Point2f> pts1_start = pts1;
   cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0, pts1, mask_klt, error, win_size, pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
 
-  // Blur-to-blur: after convolving each patch with the other image's blur, both show the same doubly blurred texture
-  for (const auto &item : kernels) {
-    const size_t i = item.first;
-    const int half = 60;
-    const cv::Point2f c0(std::round(pts0[i].x), std::round(pts0[i].y)), c1(std::round(pts1_start[i].x), std::round(pts1_start[i].y));
-    const cv::Point2f mid(half, half);
-    cv::Mat patch0, patch1;
-    cv::getRectSubPix(img0pyr[0], cv::Size(2 * half + 1, 2 * half + 1), c0, patch0);
-    cv::getRectSubPix(img1pyr[0], cv::Size(2 * half + 1, 2 * half + 1), c1, patch1);
-    cv::filter2D(patch0, patch0, -1, item.second.second);
-    cv::filter2D(patch1, patch1, -1, item.second.first);
-    std::vector<cv::Point2f> p0 = {pts0[i] - c0 + mid}, p1 = {pts1_start[i] - c1 + mid};
-    std::vector<uchar> ok;
-    cv::calcOpticalFlowPyrLK(patch0, patch1, p0, p1, ok, error, win_size, 3, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
-    pts1[i] = p1[0] - mid + c1;
-    mask_klt[i] = ok[0];
-  }
-
-  // Normalize these points, so we can then do ransac
-  // We don't want to do ransac on distorted image uvs since the mapping is nonlinear
-  std::vector<cv::Point2f> pts0_n, pts1_n;
-  for (size_t i = 0; i < pts0.size(); i++) {
-    pts0_n.push_back(camera_calib.at(id0)->undistort_cv(pts0.at(i)));
-    pts1_n.push_back(camera_calib.at(id1)->undistort_cv(pts1.at(i)));
-  }
-
-  // Do RANSAC outlier rejection (note since we normalized the max pixel error is now in the normalized cords)
+  // Do RANSAC outlier rejection on normalized points, since the distortion is nonlinear (max pixel error is in normalized cords)
   std::vector<uchar> mask_rsc;
-  double max_focallength_img0 = std::max(camera_calib.at(id0)->get_K()(0, 0), camera_calib.at(id0)->get_K()(1, 1));
-  double max_focallength_img1 = std::max(camera_calib.at(id1)->get_K()(0, 0), camera_calib.at(id1)->get_K()(1, 1));
-  double max_focallength = std::max(max_focallength_img0, max_focallength_img1);
-  cv::findFundamentalMat(pts0_n, pts1_n, cv::FM_RANSAC, 2.0 / max_focallength, 0.999, mask_rsc);
+  auto ransac = [&]() {
+    std::vector<cv::Point2f> pts0_n, pts1_n;
+    for (size_t i = 0; i < pts0.size(); i++) {
+      pts0_n.push_back(camera_calib.at(id0)->undistort_cv(pts0.at(i)));
+      pts1_n.push_back(camera_calib.at(id1)->undistort_cv(pts1.at(i)));
+    }
+    double max_focallength_img0 = std::max(camera_calib.at(id0)->get_K()(0, 0), camera_calib.at(id0)->get_K()(1, 1));
+    double max_focallength_img1 = std::max(camera_calib.at(id1)->get_K()(0, 0), camera_calib.at(id1)->get_K()(1, 1));
+    double max_focallength = std::max(max_focallength_img0, max_focallength_img1);
+    cv::findFundamentalMat(pts0_n, pts1_n, cv::FM_RANSAC, 2.0 / max_focallength, 0.999, mask_rsc);
+  };
+  ransac();
+
+  // Blur-to-blur: after convolving each patch with the other image's blur, both show the same doubly blurred texture.
+  // KLT inliers start at their KLT result and keep it if this match fails. The others start at the gyro prediction plus
+  // the median inlier offset, which stands for the translation that the gyro does not predict.
+  if (!kernels.empty() && mask_rsc.size() == pts0.size()) {
+    std::vector<float> dx, dy;
+    for (size_t i = 0; i < pts0.size(); i++) {
+      if (mask_klt[i] && mask_rsc[i]) {
+        dx.push_back(pts1[i].x - pts1_start[i].x);
+        dy.push_back(pts1[i].y - pts1_start[i].y);
+      }
+    }
+    std::nth_element(dx.begin(), dx.begin() + dx.size() / 2, dx.end());
+    std::nth_element(dy.begin(), dy.begin() + dy.size() / 2, dy.end());
+    const cv::Point2f offset(dx[dx.size() / 2], dy[dy.size() / 2]);
+    for (const auto &item : kernels) {
+      const size_t i = item.first;
+      const bool inlier = mask_klt[i] && mask_rsc[i];
+      const cv::Point2f start = inlier ? pts1[i] : pts1_start[i] + offset;
+      const int half = 60;
+      const cv::Point2f mid(half, half), c0(std::round(pts0[i].x), std::round(pts0[i].y)), c1(std::round(start.x), std::round(start.y));
+      cv::Mat patch0, patch1;
+      cv::getRectSubPix(img0pyr[0], cv::Size(2 * half + 1, 2 * half + 1), c0, patch0);
+      cv::getRectSubPix(img1pyr[0], cv::Size(2 * half + 1, 2 * half + 1), c1, patch1);
+      cv::filter2D(patch0, patch0, -1, item.second.second);
+      cv::filter2D(patch1, patch1, -1, item.second.first);
+      std::vector<cv::Point2f> p0 = {pts0[i] - c0 + mid}, p1 = {start - c1 + mid};
+      std::vector<uchar> ok;
+      cv::calcOpticalFlowPyrLK(patch0, patch1, p0, p1, ok, error, win_size, 3, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+      if (ok[0]) {
+        pts1[i] = p1[0] - mid + c1;
+        mask_klt[i] = 1;
+      }
+    }
+    ransac();
+  }
 
   // Loop through and record only ones that are valid
   for (size_t i = 0; i < mask_klt.size(); i++) {

@@ -224,7 +224,7 @@ cv::Mat1f ExposurePatch::blur_kernel(const std::vector<cv::Point2f> &path) {
   const int h = static_cast<int>(std::ceil(reach)) + 1, n = 200;
   cv::Mat1f kernel = cv::Mat1f::zeros(2 * h + 1, 2 * h + 1);
   for (int i = 0; i < n; ++i) {
-    const float s = i * (path.size() - 1.0f) / n;
+    const float s = (i + 0.5f) * (path.size() - 1.0f) / n; // interval centres keep the kernel centred on the midpoint
     const int k = static_cast<int>(s);
     const cv::Point2f d = path[k] + (s - k) * (path[k + 1] - path[k]);
     const float x = h - d.x, y = h - d.y;
