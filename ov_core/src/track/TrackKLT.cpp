@@ -111,6 +111,10 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   cv::Mat1f raw_image;
   if (message.exposure_seconds > 0.0)
     message.images.at(msg_id).convertTo(raw_image, CV_32F);
+  // OV_FAST_ACTIVE: FAST threshold once exposure processing is active, i.e. after initialization in the offline runner
+  static const char *fast_active = std::getenv("OV_FAST_ACTIVE");
+  if (fast_active && !raw_image.empty())
+    threshold = std::atoi(fast_active);
   auto &references = sharp_references[cam_id];
   rT2 = boost::posix_time::microsec_clock::local_time();
 
