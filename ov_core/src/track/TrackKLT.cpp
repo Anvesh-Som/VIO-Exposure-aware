@@ -198,7 +198,11 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   }
 
   // Lets track temporally
-  perform_matching(img_pyramid_last[cam_id], imgpyr, pts_left_old, pts_left_new, cam_id, cam_id, mask_ll, kernels);
+  const bool hses = control_mode == ExposureControl::Mode::Hses || control_mode == ExposureControl::Mode::HsesIso;
+  if (hses && !raw_image.empty() && last_timestamp.count(cam_id))
+    match_hses(message, cam_id, img_last[cam_id], img, pts_left_old, pts_left_new, mask_ll);
+  else
+    perform_matching(img_pyramid_last[cam_id], imgpyr, pts_left_old, pts_left_new, cam_id, cam_id, mask_ll, kernels);
   if (control_mode == ExposureControl::Mode::Relink && !raw_image.empty() && last_timestamp.count(cam_id))
     relink(message, cam_id, img_last[cam_id], img, pts_left_old, pts_left_new, mask_ll);
   assert(pts_left_new.size() == ids_left_old.size());
@@ -987,6 +991,77 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
       grid_2d_close1.at<uint8_t>(y_grid, x_grid) = 255;
     }
   }
+}
+
+void TrackKLT::match_hses(const CameraData &message, size_t cam_id, const cv::Mat &img0, const cv::Mat &img1,
+                          const std::vector<cv::KeyPoint> &kpts0, std::vector<cv::KeyPoint> &kpts1, std::vector<uchar> &mask) {
+  mask.assign(kpts0.size(), 0);
+  if (kpts0.size() < 10) // as in perform_matching
+    return;
+  CamBase &camera = *camera_calib.at(cam_id);
+  const double t0 = last_timestamp[cam_id], e0 = last_exposure_seconds[cam_id], t1 = message.timestamp, e1 = message.exposure_seconds;
+  const double focal = camera.get_K()(0, 0);
+
+  // Integral of |gyro|, 1 ms steps at most
+  auto angle = [&](double from, double to) {
+    double sum = 0;
+    const int n = std::ceil((to - from) / 1e-3);
+    for (int k = 0; k < n; k++) {
+      Eigen::Matrix3d R;
+      if (!ExposurePatch::rotation_between(message, from + (to - from) * k / n, from + (to - from) * (k + 1) / n, R))
+        throw std::runtime_error("match_hses: no IMU coverage");
+      sum += Eigen::AngleAxisd(R).angle();
+    }
+    return sum;
+  };
+  auto clip = [](double v, double lo, double hi) { return std::min(hi, std::max(lo, v)); };
+  const double blur = focal * angle(t1 - 0.5 * e1, t1 + 0.5 * e1), turn = angle(t0, t1);
+  const double r_exp = clip(e1 / 0.010, 0, 3), r_change = clip(std::abs(std::log(e1 / e0)), 0, 3), r_motion = clip(blur / 2.0, 0, 3);
+  const double q = std::exp(-(0.25 * r_exp + 0.20 * r_change + 0.30 * r_motion));
+  const int window = blur <= 2 ? 21 : blur <= 4 ? 25 : 31, levels = turn <= 0.03 ? 3 : 4;
+  const double max_fb = clip(0.5 + 0.3 * r_motion, 0.5, 1.2), max_residual = clip(30 * q, 8, 30);
+
+  std::vector<cv::Point2f> pts0, pts1;
+  for (const auto &kpt : kpts0) {
+    pts0.push_back(kpt.pt);
+    pts1.push_back(turn > 0.01 && blur > 1 ? ExposurePatch::rotate_pixel(message, camera, kpt.pt, t0, t1) : kpt.pt);
+  }
+  std::vector<uchar> ok, ok_back;
+  std::vector<float> residual, unused;
+  const cv::TermCriteria term(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
+  cv::calcOpticalFlowPyrLK(img0, img1, pts0, pts1, ok, residual, cv::Size(window, window), levels, term, cv::OPTFLOW_USE_INITIAL_FLOW);
+  std::vector<cv::Point2f> back = pts0;
+  cv::calcOpticalFlowPyrLK(img1, img0, pts1, back, ok_back, unused, cv::Size(window, window), levels, term, cv::OPTFLOW_USE_INITIAL_FLOW);
+
+  size_t consistent = 0, low_residual = 0;
+  std::vector<size_t> kept;
+  std::vector<cv::Point2f> n0, n1;
+  for (size_t i = 0; i < pts0.size(); i++) {
+    kpts1[i].pt = pts1[i];
+    if (!ok[i] || !ok_back[i] || cv::norm(back[i] - pts0[i]) > max_fb)
+      continue;
+    consistent++;
+    if (residual[i] > max_residual)
+      continue;
+    low_residual++;
+    cv::Mat a, b, score;
+    cv::getRectSubPix(img0, cv::Size(11, 11), pts0[i], a, CV_32F);
+    cv::getRectSubPix(img1, cv::Size(11, 11), pts1[i], b, CV_32F);
+    cv::matchTemplate(a, b, score, cv::TM_CCOEFF_NORMED);
+    if (cv::countNonZero(a > 245) > 0.15 * 121 || cv::countNonZero(b > 245) > 0.15 * 121 || score.at<float>(0, 0) < 0.65)
+      continue;
+    kept.push_back(i);
+    n0.push_back(camera.undistort_cv(pts0[i]));
+    n1.push_back(camera.undistort_cv(pts1[i]));
+  }
+  PRINT_INFO("[HSES]: %.6f blur %.2f q %.2f window %d points %zu forward-backward %zu residual %zu kept %zu\n", t1, blur, q, window, pts0.size(), consistent,
+             low_residual, kept.size());
+  if (kept.size() < 10)
+    return;
+  std::vector<uchar> inlier;
+  cv::findFundamentalMat(n0, n1, cv::FM_RANSAC, 2.0 / focal, 0.999, inlier);
+  for (size_t k = 0; k < inlier.size(); k++)
+    mask[kept[k]] = inlier[k];
 }
 
 void TrackKLT::relink(const CameraData &message, size_t cam_id, const cv::Mat &img0, const cv::Mat &img1,
