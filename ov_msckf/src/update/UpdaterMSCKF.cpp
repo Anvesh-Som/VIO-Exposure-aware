@@ -20,6 +20,7 @@
  */
 
 #include "UpdaterMSCKF.h"
+#include <cstdio>
 #include <cstdlib>
 
 #include "UpdaterHelper.h"
@@ -167,6 +168,19 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   size_t ct_jacob = 0;
   size_t ct_meas = 0;
 
+  // OV_GATE_DUMP=<file>: everything the chi2 gate sees, as doubles (read by research/loo_gate.py). Per update: -1, time, number of clones,
+  // {time, id, q_GtoI, p_IinG} per clone, N, P (N x N). Per track: -2, feature id, rows, cols, chi2, threshold, state id of each column, H, r (whitened).
+  static FILE *dump = std::getenv("OV_GATE_DUMP") ? std::fopen(std::getenv("OV_GATE_DUMP"), "wb") : nullptr;
+  auto put = [&](const Eigen::MatrixXd &m) { std::fwrite(m.data(), sizeof(double), m.size(), dump); };
+  auto num = [&](double v) { std::fwrite(&v, sizeof(double), 1, dump); };
+  if (dump) {
+    num(-1), num(state->_timestamp), num(state->_clones_IMU.size());
+    for (const auto &c : state->_clones_IMU)
+      num(c.first), num(c.second->id()), put(c.second->value());
+    const Eigen::MatrixXd P = StateHelper::get_full_covariance(state);
+    num(P.rows()), put(P);
+  }
+
   // 4. Compute linear system for each feature, nullspace project, and reject
   auto it2 = feature_vec.begin();
   while (it2 != feature_vec.end()) {
@@ -271,6 +285,14 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     if (debug_writer.enabled())
       debug_writer.update(feat.featid, debug_observations, _options.sigma_pix_sq,
                           chi2, _options.chi2_multipler * chi2_check);
+
+    if (dump) {
+      num(-2), num(feat.featid), num(H_x.rows()), num(H_x.cols()), num(chi2), num(_options.chi2_multipler * chi2_check);
+      for (const auto &var : Hx_order)
+        for (int i = 0; i < var->size(); ++i)
+          num(var->id() + i);
+      put(H_x), put(res);
+    }
 
     // Check if we should delete or not
     if (chi2 > _options.chi2_multipler * chi2_check) {
