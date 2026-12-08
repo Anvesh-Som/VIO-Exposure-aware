@@ -33,6 +33,12 @@ public:
   static bool rotation_between(const CameraData &data, double from, double to, Eigen::Matrix3d &rotation);
   static double streak_pixels(const CameraData &data, CamBase &camera, const cv::Point2f &point, double time,
                               double duration);
+  /// Pixel of a point seen at time `from` after pure camera rotation until time `to`.
+  static cv::Point2f rotate_pixel(const CameraData &data, CamBase &camera, const cv::Point2f &point, double from, double to);
+  /// Displacement of a point relative to the exposure midpoint `time`, at 9 uniform times over the exposure.
+  static std::vector<cv::Point2f> blur_path(const CameraData &data, CamBase &camera, const cv::Point2f &point, double time, double duration);
+  /// Convolution kernel of a displacement path, already flipped for cv::filter2D (which correlates).
+  static cv::Mat1f blur_kernel(const std::vector<cv::Point2f> &path);
   static bool make_reference(const cv::Mat1f &image, cv::Point2f point, double time, Reference &reference);
   static bool refine(const cv::Mat1f &image, CamBase &camera, const CameraData &data, const Reference &reference,
                      cv::Point2f &point, Eigen::Matrix2d &covariance, Diagnostics *debug = nullptr);
