@@ -181,7 +181,8 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
 
   // Gyro-predicted start points, and blur kernels for points with at least 3 px of streak in either image
   std::map<size_t, std::pair<cv::Mat1f, cv::Mat1f>> kernels;
-  if ((control_mode == ExposureControl::Mode::Gyro || control_mode == ExposureControl::Mode::Cross) && !raw_image.empty() &&
+  if ((control_mode == ExposureControl::Mode::Gyro || control_mode == ExposureControl::Mode::Cross ||
+       control_mode == ExposureControl::Mode::GyroIso) && !raw_image.empty() &&
       last_timestamp.count(cam_id)) {
     CamBase &camera = *camera_calib.at(cam_id);
     const double t0 = last_timestamp[cam_id], e0 = last_exposure_seconds[cam_id], t1 = message.timestamp, e1 = message.exposure_seconds;
