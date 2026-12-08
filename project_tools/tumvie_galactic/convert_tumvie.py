@@ -250,6 +250,12 @@ def convert(args):
     if not np.isfinite(np.array([list(map(float, r[1:7])) for r in imu_rows])).all():
         raise ValueError("nonfinite IMU measurements")
     offset_ns = int(round(args.camera_imu_offset * 10**9))
+    # Several released sequences start with one image taken before the first IMU sample: drop such leading images.
+    skip = 0
+    while 2 * (stamps[skip] + offset_ns - imu_stamps[0]) < exposures[skip]:
+        skip += 1
+    files, stamps, exposures = files[skip:], stamps[skip:], exposures[skip:]
+    print("Dropped {} leading images without IMU coverage".format(skip))
     for t, e in zip(stamps, exposures):
         if 2 * (t + offset_ns - imu_stamps[0]) < e or 2 * (imu_stamps[-1] - t - offset_ns) < e:
             raise ValueError("IMU does not bracket an image exposure; check that the complete released IMU file is present")

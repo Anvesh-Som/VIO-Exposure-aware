@@ -49,6 +49,7 @@ if (NOT catkin_FOUND OR NOT ENABLE_ROS)
     list(FILTER OVCORE_LIBRARY_SOURCES EXCLUDE REGEX ".*test_profile\\.cpp$")
     list(FILTER OVCORE_LIBRARY_SOURCES EXCLUDE REGEX ".*test_webcam\\.cpp$")
     list(FILTER OVCORE_LIBRARY_SOURCES EXCLUDE REGEX ".*test_tracking\\.cpp$")
+    list(FILTER OVCORE_LIBRARY_SOURCES EXCLUDE REGEX ".*test_exposure_patch\\.cpp$")
     list(APPEND LIBRARY_SOURCES ${OVCORE_LIBRARY_SOURCES})
     include_directories(${CMAKE_SOURCE_DIR}/../ov_core/src/)
     install(DIRECTORY ${CMAKE_SOURCE_DIR}/../ov_core/src/
@@ -133,6 +134,9 @@ if (catkin_FOUND AND ENABLE_ROS)
     )
 
 endif ()
+
+add_executable(run_offline_msckf src/run_offline_msckf.cpp)
+target_link_libraries(run_offline_msckf ov_msckf_lib ${thirdparty_libraries})
 
 add_executable(run_simulation src/run_simulation.cpp)
 target_link_libraries(run_simulation ov_msckf_lib ${thirdparty_libraries})
