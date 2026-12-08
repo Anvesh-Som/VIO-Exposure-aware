@@ -401,3 +401,6 @@ project_tools/run_offline.sh <converted dir> <raw dir> isotropic state.txt 22
 - Extra modes: `gyro` (KLT starts at the gyro-predicted pixel), `cross` (`gyro` + blur-to-blur matching), `gyroiso` (`gyro` + the scalar R rule), `coord` (reference-patch refinement of `full`, configured R everywhere).
 - `OV_EXPOSURE_NOISE="s0,a"` sets R = (s0² + (a·streak)²) I for baseline, gyro and cross; `OV_FAST_ACTIVE=10` sets the FAST threshold after initialization. Both are experimental: small-sigma settings diverged on mocap-shake2.
 - Compare modes over several first-image indices. One pair of runs is not evidence: on mocap-shake the baseline alone varies between 3.2 and 4.9 cm.
+- `OV_BLAME=4,0 OV_EXPOSURE_NOISE=0.6,0` with mode `baseline`: soft gate. Tracks get Student-t weights (nu = 4) instead of the hard chi2 gate. Lowest-risk setting so far in mono, but the covariance becomes more overconfident. Keep the second number 0; 1 is unstable.
+- `relink` (search again for lost points) and `hses` / `hsesiso` (port of the HS-ES-VINS front end) are negative or mixed results, kept for reference.
+- Stereo: a config with two cameras and `right_images/` in the raw directory; modes `baseline` and `isotropic` only. `OV_STEREO_CHECK=1` adds a left-right epipolar check.
