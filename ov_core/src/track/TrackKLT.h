@@ -134,6 +134,10 @@ protected:
                         std::vector<cv::KeyPoint> &pts1, size_t id0, size_t id1, std::vector<uchar> &mask_out,
                         const std::map<size_t, std::pair<cv::Mat1f, cv::Mat1f>> &kernels = {});
 
+  /// HS-ES-VINS front end: window, pyramid, start point and checks follow the exposure/motion risk of the frame, then the usual RANSAC.
+  void match_hses(const CameraData &message, size_t cam_id, const cv::Mat &img0, const cv::Mat &img1, const std::vector<cv::KeyPoint> &kpts0,
+                  std::vector<cv::KeyPoint> &kpts1, std::vector<uchar> &mask);
+
   /// Search the points that KLT lost (mask 0) again in the same frame and set their mask to 1 if every check passes.
   /// Start = gyro rotation + median offset of the 8 nearest KLT inliers; match on patches blurred with each other's kernel.
   void relink(const CameraData &message, size_t cam_id, const cv::Mat &img0, const cv::Mat &img1, const std::vector<cv::KeyPoint> &kpts0,
