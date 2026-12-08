@@ -386,3 +386,17 @@ The proposed next isolated experiment is reference-based **coordinate refinement
 - Dataset paper: https://arxiv.org/abs/2108.07329
 
 This README accompanies the work compilation report. It describes the retained project tools and current configuration, not a new source-code release or a measured guarantee of real-time accuracy.
+
+## 15. Deterministic offline runner (no ROS playback)
+
+Inside the container, one command builds (first time only, into `build_offline` next to the repository) and runs:
+
+```bash
+project_tools/run_offline.sh <converted dir> <raw dir> isotropic state.txt 22
+```
+
+- `<raw dir>` contains `left_images/`, `imu_data.txt`; `<converted dir>` is the converter output (`--prepare-only` is enough). The last argument is the first image index; indices up to about 20 fall into the alternating-exposure start-up.
+- Repeated runs are bit-identical. Exposure processing starts after the first filter update, so all modes share the same initial state (`OV_EXPOSURE_FROM_START=1` activates it from the first image, as the ROS path does).
+- Extra modes: `gyro` (KLT starts at the gyro-predicted pixel), `cross` (`gyro` + blur-to-blur matching), `gyroiso` (`gyro` + the scalar R rule).
+- `OV_EXPOSURE_NOISE="s0,a"` sets R = (s0² + (a·streak)²) I for baseline, gyro and cross; `OV_FAST_ACTIVE=10` sets the FAST threshold after initialization. Both are experimental: small-sigma settings diverged on mocap-shake2.
+- Compare modes over several first-image indices. One pair of runs is not evidence: on mocap-shake the baseline alone varies between 3.2 and 4.9 cm.
