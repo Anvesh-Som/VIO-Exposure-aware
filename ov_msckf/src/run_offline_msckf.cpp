@@ -104,12 +104,12 @@ int main(int argc, char **argv) {
       if (!app->initialized() || state->_timestamp == last_saved)
         continue;
       last_saved = state->_timestamp;
-      // same leading columns as the ROS state file: t, q_GtoI (JPL xyzw), p, v, bg, ba
-      fprintf(out, "%.5f", state->_timestamp + state->_calib_dt_CAMtoIMU->value()(0));
+      // same leading columns as the ROS state file: t (camera clock), q_GtoI (JPL xyzw), p, v, bg, ba; then the camera-IMU time offset
+      fprintf(out, "%.5f", state->_timestamp);
       const Eigen::VectorXd x = state->_imu->value();
       for (int i = 0; i < 16; ++i)
         fprintf(out, " %.9f", x(i));
-      fprintf(out, "\n");
+      fprintf(out, " %.7f\n", state->_calib_dt_CAMtoIMU->value()(0));
     }
   }
   fclose(out);
