@@ -3,6 +3,7 @@
 #define OV_CORE_EXPOSURE_CONTROL_H
 #include <Eigen/Core>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -39,6 +40,15 @@ public:
   // This is the EXISTING fallback rule, not a newly calibrated noise model.
   // Zero is the feature database sentinel for the configured baseline R.
   static Eigen::Matrix2d fallback_covariance(Mode mode, double blur) {
+    // OV_EXPOSURE_NOISE="s0,a" (with baseline, gyro or cross): R = (s0^2 + (a * streak)^2) I for every observation
+    static const Eigen::Vector2d noise = [] {
+      Eigen::Vector2d v(0, 0);
+      if (const char *text = std::getenv("OV_EXPOSURE_NOISE"))
+        std::sscanf(text, "%lf,%lf", &v(0), &v(1));
+      return v;
+    }();
+    if (noise(0) > 0.0 && blur >= 0.0)
+      return (noise(0) * noise(0) + noise(1) * noise(1) * blur * blur) * Eigen::Matrix2d::Identity();
     if (mode == Mode::Baseline || mode == Mode::Gyro || mode == Mode::Cross || !(blur >= 0.75)) return Eigen::Matrix2d::Zero();
     const double variance = std::min(25.0, std::max(4.0, 0.25 * blur * blur));
     return variance * Eigen::Matrix2d::Identity();
