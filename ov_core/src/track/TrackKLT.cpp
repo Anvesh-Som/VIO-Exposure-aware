@@ -1205,7 +1205,10 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
   // Blur-to-blur: after convolving each patch with the other image's blur, both show the same doubly blurred texture.
   // KLT inliers start at their KLT result and keep it if this match fails. The others start at the gyro prediction plus
   // the median inlier offset, which stands for the translation that the gyro does not predict.
-  if (!kernels.empty() && mask_rsc.size() == pts0.size()) {
+  size_t inliers = 0;
+  for (size_t i = 0; i < mask_rsc.size(); i++)
+    inliers += mask_klt[i] && mask_rsc[i];
+  if (!kernels.empty() && inliers > 0) {
     std::vector<float> dx, dy;
     for (size_t i = 0; i < pts0.size(); i++) {
       if (mask_klt[i] && mask_rsc[i]) {
