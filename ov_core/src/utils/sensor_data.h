@@ -76,6 +76,10 @@ struct CameraData {
   double cam_to_imu_offset = 0.0;
   Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
   Eigen::Matrix3d R_ItoC = Eigen::Matrix3d::Identity();
+  Eigen::Matrix3d R_ItoC_right = Eigen::Matrix3d::Identity(); // stereo only
+
+  /// Stereo only, nonzero enables the check: new left-right pairs must lie within 2 px of x_right^T E x_left = 0.
+  cv::Matx33d E_LtoR = cv::Matx33d::zeros();
 
   /// Sort function to allow for using of STL containers
   bool operator<(const CameraData &other) const {

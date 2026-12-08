@@ -15,10 +15,11 @@ public:
   // Gyro: KLT starts at the gyro-predicted pixel. Cross: Gyro + blur-to-blur matching. Both keep the configured R.
   // GyroIso: Gyro with the scalar R rule of Isotropic.
   // Coord: the reference-patch refinement of Full, with the configured R for every observation (refined or not).
-  enum class Mode { Full, Baseline, Isotropic, Gyro, Cross, GyroIso, Coord };
+  // Relink: baseline KLT; points it loses are searched again in the same frame (TrackKLT::relink), configured R.
+  enum class Mode { Full, Baseline, Isotropic, Gyro, Cross, GyroIso, Coord, Relink };
 
   static const char *name(Mode mode) {
-    return mode == Mode::Baseline ? "baseline" : mode == Mode::Isotropic ? "isotropic" : mode == Mode::Gyro ? "gyro" : mode == Mode::Cross ? "cross" : mode == Mode::GyroIso ? "gyroiso" : mode == Mode::Coord ? "coord" : "full";
+    return mode == Mode::Baseline ? "baseline" : mode == Mode::Isotropic ? "isotropic" : mode == Mode::Gyro ? "gyro" : mode == Mode::Cross ? "cross" : mode == Mode::GyroIso ? "gyroiso" : mode == Mode::Coord ? "coord" : mode == Mode::Relink ? "relink" : "full";
   }
 
   static Mode mode() {
@@ -33,7 +34,8 @@ public:
       else if (text == "cross") result = Mode::Cross;
       else if (text == "gyroiso") result = Mode::GyroIso;
       else if (text == "coord") result = Mode::Coord;
-      else throw std::invalid_argument("OV_EXPOSURE_CONTROL must be full, baseline, isotropic, gyro, cross, gyroiso or coord");
+      else if (text == "relink") result = Mode::Relink;
+      else throw std::invalid_argument("OV_EXPOSURE_CONTROL must be full, baseline, isotropic, gyro, cross, gyroiso, coord or relink");
       std::cerr << "[EXPOSURE CONTROL] mode=" << name(result)
                 << "; patch fitting=" << (result == Mode::Full || result == Mode::Coord ? "enabled" : "disabled") << '\n';
       return result;
@@ -53,7 +55,7 @@ public:
     }();
     if (noise(0) > 0.0 && blur >= 0.0)
       return (noise(0) * noise(0) + noise(1) * noise(1) * blur * blur) * Eigen::Matrix2d::Identity();
-    if (mode == Mode::Baseline || mode == Mode::Gyro || mode == Mode::Cross || mode == Mode::Coord || !(blur >= 0.75)) return Eigen::Matrix2d::Zero();
+    if (mode == Mode::Baseline || mode == Mode::Gyro || mode == Mode::Cross || mode == Mode::Coord || mode == Mode::Relink || !(blur >= 0.75)) return Eigen::Matrix2d::Zero();
     const double variance = std::min(25.0, std::max(4.0, 0.25 * blur * blur));
     return variance * Eigen::Matrix2d::Identity();
   }

@@ -19,6 +19,7 @@
 #include "state/State.h"
 #include "utils/opencv_yaml_parse.h"
 #include "utils/print.h"
+#include "utils/quat_ops.h"
 
 int main(int argc, char **argv) {
   const std::string converted = argv[1], raw = argv[2], out_path = argv[3];
@@ -90,6 +91,11 @@ int main(int argc, char **argv) {
       cam.sensor_ids.push_back(0);
       cam.images.push_back(cv::imread(raw + "/left_images" + name, cv::IMREAD_GRAYSCALE));
       cam.masks.push_back(cv::Mat::zeros(cam.images[0].size(), CV_8UC1));
+      if (params.use_stereo) { // same index, time and exposure as the left image
+        cam.sensor_ids.push_back(1);
+        cam.images.push_back(cv::imread(raw + "/right_images" + name, cv::IMREAD_GRAYSCALE));
+        cam.masks.push_back(cam.masks[0].clone());
+      }
 #ifndef STOCK_OPENVINS
       if (from_start || app->initialized()) {
         cam.exposure_seconds = exposure;
@@ -97,6 +103,16 @@ int main(int argc, char **argv) {
         cam.cam_to_imu_offset = offset;
         cam.gyro_bias = app->get_state()->_imu->bias_g();
         cam.R_ItoC = app->get_state()->_calib_IMUtoCAM.at(0)->Rot();
+        if (params.use_stereo) {
+          const auto left = app->get_state()->_calib_IMUtoCAM.at(0), right = app->get_state()->_calib_IMUtoCAM.at(1);
+          cam.R_ItoC_right = right->Rot();
+          if (std::getenv("OV_STEREO_CHECK")) { // E = [t]x R with x_right = R x_left + t
+            const Eigen::Matrix3d R = right->Rot() * left->Rot().transpose();
+            const Eigen::Matrix3d E = ov_core::skew_x(right->pos() - R * left->pos()) * R;
+            for (int i = 0; i < 9; ++i)
+              cam.E_LtoR(i / 3, i % 3) = E(i / 3, i % 3);
+          }
+        }
       }
 #endif
       app->feed_measurement_camera(cam);
