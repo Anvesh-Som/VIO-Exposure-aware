@@ -253,6 +253,8 @@ Eigen::MatrixXd StateHelper::get_marginal_covariance(std::shared_ptr<State> stat
   return Small_cov;
 }
 
+void StateHelper::scale_covariance(std::shared_ptr<State> state, double factor) { state->_Cov *= factor; }
+
 Eigen::MatrixXd StateHelper::get_full_covariance(std::shared_ptr<State> state) {
 
   // Size of the covariance is the active

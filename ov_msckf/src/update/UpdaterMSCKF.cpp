@@ -181,6 +181,15 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     num(P.rows()), put(P);
   }
 
+  // OV_BLAME="nu,evidence": no chi2 gate. Student-t noise (nu) per track and, if evidence = 1, a pose prior scale found by evidence maximisation.
+  static const Eigen::Vector2d blame = [] {
+    Eigen::Vector2d v(0, 0);
+    if (const char *text = std::getenv("OV_BLAME"))
+      std::sscanf(text, "%lf,%lf", &v(0), &v(1));
+    return v;
+  }();
+  std::vector<std::pair<int, int>> track_rows; // first row, rows
+
   // 4. Compute linear system for each feature, nullspace project, and reject
   auto it2 = feature_vec.begin();
   while (it2 != feature_vec.end()) {
@@ -298,7 +307,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     }
 
     // Check if we should delete or not
-    if (chi2 > _options.chi2_multipler * chi2_check) {
+    if (blame(0) == 0 && chi2 > _options.chi2_multipler * chi2_check) {
       (*it2)->to_delete = true;
       it2 = feature_vec.erase(it2);
       // PRINT_DEBUG("featid = %d\n", feat.featid);
@@ -332,6 +341,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
     // Append our residual and move forward
     res_big.block(ct_meas, 0, res.rows(), 1) = res;
+    track_rows.push_back({ct_meas, (int)res.rows()});
     ct_meas += res.rows();
     it2++;
   }
@@ -351,6 +361,33 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   assert(ct_jacob <= max_hx_size);
   res_big.conservativeResize(ct_meas, 1);
   Hx_big.conservativeResize(ct_meas, ct_jacob);
+
+  // Attribute the innovation: EM over the track weights w (measurement side) and the prior scale lambda (pose side).
+  // y = prior-whitened correction, x = L y with L L^T = P, y ~ N(0, lambda I). R already carries the exposure-dependent noise.
+  if (blame(0) > 0) {
+    const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(StateHelper::get_marginal_covariance(state, Hx_order_big));
+    const Eigen::MatrixXd G = Hx_big * eig.eigenvectors() * eig.eigenvalues().cwiseMax(0).cwiseSqrt().asDiagonal();
+    const int n = G.cols();
+    Eigen::VectorXd w = Eigen::VectorXd::Ones(ct_meas);
+    double lambda = 1;
+    for (int it = 0; it < 10; ++it) {
+      const Eigen::MatrixXd A = G.transpose() * w.asDiagonal() * G + Eigen::MatrixXd::Identity(n, n) / lambda;
+      const Eigen::MatrixXd C = A.llt().solve(Eigen::MatrixXd::Identity(n, n));
+      const Eigen::VectorXd y = C * (G.transpose() * w.cwiseProduct(res_big));
+      const Eigen::VectorXd e = res_big - G * y;
+      for (const auto &t : track_rows) {
+        const auto Gj = G.middleRows(t.first, t.second);
+        const double expected = e.segment(t.first, t.second).squaredNorm() + (Gj * C).cwiseProduct(Gj).sum();
+        w.segment(t.first, t.second).setConstant((blame(0) + t.second) / (blame(0) + expected));
+      }
+      if (blame(1) > 0)
+        lambda = std::max(1.0, y.squaredNorm() / (n - C.trace() / lambda));
+    }
+    Hx_big = w.cwiseSqrt().asDiagonal() * Hx_big;
+    res_big = w.cwiseSqrt().asDiagonal() * res_big;
+    StateHelper::scale_covariance(state, lambda);
+    PRINT_INFO("[BLAME]: %.6f tracks %zu lambda %.2f mean weight %.2f\n", state->_timestamp, track_rows.size(), lambda, w.mean());
+  }
 
   // 5. Perform measurement compression
   UpdaterHelper::measurement_compress_inplace(Hx_big, res_big);

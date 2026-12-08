@@ -124,6 +124,9 @@ public:
    */
   static Eigen::MatrixXd get_full_covariance(std::shared_ptr<State> state);
 
+  /// Multiply the whole covariance by a factor
+  static void scale_covariance(std::shared_ptr<State> state, double factor);
+
   /**
    * @brief Marginalizes a variable, properly modifying the ordering/covariances in the state
    *
