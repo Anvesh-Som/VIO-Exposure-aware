@@ -98,7 +98,7 @@ void TrackKLT::feed_new_camera(const CameraData &message) {
 
 void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   const auto control_mode = ExposureControl::mode();
-  const bool patch_processing = control_mode == ExposureControl::Mode::Full;
+  const bool patch_processing = control_mode == ExposureControl::Mode::Full || control_mode == ExposureControl::Mode::Coord;
 
   // Lock this data feed for this camera
   size_t cam_id = message.sensor_ids.at(msg_id);
@@ -263,6 +263,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
         debug_success = ExposurePatch::refine(raw_image, *camera_calib.at(cam_id), message, references.at(good_ids_left[i]),
                                   good_left[i].pt, covariance, debug_enabled ? &debug : nullptr);
         if (debug_success) ++exposure_refined;
+        if (control_mode == ExposureControl::Mode::Coord) covariance = ExposureControl::fallback_covariance(control_mode, blur);
       }
       if (patch_processing && blur >= 0.0 && blur < 0.75) {
         ExposurePatch::Reference candidate;
