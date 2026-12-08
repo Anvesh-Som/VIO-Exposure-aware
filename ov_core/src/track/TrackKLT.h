@@ -123,6 +123,7 @@ protected:
    * @param pts1 points we have tracked
    * @param id0 id of the first camera
    * @param id1 id of the second camera
+   * @param kernels blur kernels (image 0, image 1) by point index; these points are matched blur-to-blur: img0*k1 against img1*k0
    * @param mask_out what points had valid tracks
    *
    * This will track features from the first image into the second image.
@@ -130,7 +131,8 @@ protected:
    * If the second vector is non-empty, it will be used as an initial guess of where the keypoints are in the second image.
    */
   void perform_matching(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, std::vector<cv::KeyPoint> &pts0,
-                        std::vector<cv::KeyPoint> &pts1, size_t id0, size_t id1, std::vector<uchar> &mask_out);
+                        std::vector<cv::KeyPoint> &pts1, size_t id0, size_t id1, std::vector<uchar> &mask_out,
+                        const std::map<size_t, std::pair<cv::Mat1f, cv::Mat1f>> &kernels = {});
 
   // Parameters for our FAST grid detector
   int threshold;

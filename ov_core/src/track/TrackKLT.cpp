@@ -128,8 +128,8 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     img_mask_last[cam_id] = mask;
     pts_last[cam_id] = good_left;
     ids_last[cam_id] = good_ids_left;
-    if (patch_processing && !raw_image.empty()) {
-      for (size_t i = 0; i < good_left.size(); ++i) {
+    if (!raw_image.empty()) {
+      for (size_t i = 0; patch_processing && i < good_left.size(); ++i) {
         const double blur = ExposurePatch::streak_pixels(message, *camera_calib.at(cam_id), good_left[i].pt,
                                                           message.timestamp, message.exposure_seconds);
         if (blur >= 0.0 && blur < 0.75) {
@@ -175,8 +175,25 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   std::vector<uchar> mask_ll;
   std::vector<cv::KeyPoint> pts_left_new = pts_left_old;
 
+  // Gyro-predicted start points, and blur kernels for points with at least 3 px of streak in either image
+  std::map<size_t, std::pair<cv::Mat1f, cv::Mat1f>> kernels;
+  if ((control_mode == ExposureControl::Mode::Gyro || control_mode == ExposureControl::Mode::Cross) && !raw_image.empty() &&
+      last_timestamp.count(cam_id)) {
+    CamBase &camera = *camera_calib.at(cam_id);
+    const double t0 = last_timestamp[cam_id], e0 = last_exposure_seconds[cam_id], t1 = message.timestamp, e1 = message.exposure_seconds;
+    for (size_t i = 0; i < pts_left_old.size(); ++i) {
+      pts_left_new[i].pt = ExposurePatch::rotate_pixel(message, camera, pts_left_old[i].pt, t0, t1);
+      if (control_mode != ExposureControl::Mode::Cross)
+        continue;
+      const auto path0 = ExposurePatch::blur_path(message, camera, pts_left_old[i].pt, t0, e0);
+      const auto path1 = ExposurePatch::blur_path(message, camera, pts_left_new[i].pt, t1, e1);
+      if (std::max(cv::norm(path0.back() - path0.front()), cv::norm(path1.back() - path1.front())) >= 3.0)
+        kernels[i] = {ExposurePatch::blur_kernel(path0), ExposurePatch::blur_kernel(path1)};
+    }
+  }
+
   // Lets track temporally
-  perform_matching(img_pyramid_last[cam_id], imgpyr, pts_left_old, pts_left_new, cam_id, cam_id, mask_ll);
+  perform_matching(img_pyramid_last[cam_id], imgpyr, pts_left_old, pts_left_new, cam_id, cam_id, mask_ll, kernels);
   assert(pts_left_new.size() == ids_left_old.size());
   rT4 = boost::posix_time::microsec_clock::local_time();
 
@@ -276,7 +293,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
       surviving.emplace(id, std::move(it->second));
   }
   references = std::move(surviving);
-  if (patch_processing && !raw_image.empty()) {
+  if (!raw_image.empty()) {
     raw_last[cam_id] = raw_image;
     last_timestamp[cam_id] = message.timestamp;
     last_exposure_seconds[cam_id] = message.exposure_seconds;
@@ -934,7 +951,8 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
 }
 
 void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, std::vector<cv::KeyPoint> &kpts0,
-                                std::vector<cv::KeyPoint> &kpts1, size_t id0, size_t id1, std::vector<uchar> &mask_out) {
+                                std::vector<cv::KeyPoint> &kpts1, size_t id0, size_t id1, std::vector<uchar> &mask_out,
+                                const std::map<size_t, std::pair<cv::Mat1f, cv::Mat1f>> &kernels) {
 
   // We must have equal vectors
   assert(kpts0.size() == kpts1.size());
@@ -962,7 +980,26 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
   std::vector<uchar> mask_klt;
   std::vector<float> error;
   cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
+  const std::vector<cv::Point2f> pts1_start = pts1;
   cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0, pts1, mask_klt, error, win_size, pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+
+  // Blur-to-blur: after convolving each patch with the other image's blur, both show the same doubly blurred texture
+  for (const auto &item : kernels) {
+    const size_t i = item.first;
+    const int half = 60;
+    const cv::Point2f c0(std::round(pts0[i].x), std::round(pts0[i].y)), c1(std::round(pts1_start[i].x), std::round(pts1_start[i].y));
+    const cv::Point2f mid(half, half);
+    cv::Mat patch0, patch1;
+    cv::getRectSubPix(img0pyr[0], cv::Size(2 * half + 1, 2 * half + 1), c0, patch0);
+    cv::getRectSubPix(img1pyr[0], cv::Size(2 * half + 1, 2 * half + 1), c1, patch1);
+    cv::filter2D(patch0, patch0, -1, item.second.second);
+    cv::filter2D(patch1, patch1, -1, item.second.first);
+    std::vector<cv::Point2f> p0 = {pts0[i] - c0 + mid}, p1 = {pts1_start[i] - c1 + mid};
+    std::vector<uchar> ok;
+    cv::calcOpticalFlowPyrLK(patch0, patch1, p0, p1, ok, error, win_size, 3, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+    pts1[i] = p1[0] - mid + c1;
+    mask_klt[i] = ok[0];
+  }
 
   // Normalize these points, so we can then do ransac
   // We don't want to do ransac on distorted image uvs since the mapping is nonlinear

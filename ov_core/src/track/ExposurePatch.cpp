@@ -198,6 +198,46 @@ double ExposurePatch::streak_pixels(const CameraData &data, CamBase &camera, con
   return (p1 - p0).norm();
 }
 
+cv::Point2f ExposurePatch::rotate_pixel(const CameraData &data, CamBase &camera, const cv::Point2f &point, double from, double to) {
+  Eigen::Matrix3d R; // rays at the earlier time -> rays at the later time
+  rotation_between(data, std::min(from, to), std::max(from, to), R);
+  if (to < from)
+    R.transposeInPlace();
+  Eigen::Vector2d p(point.x, point.y);
+  project(camera, R * ray(camera, p), p);
+  return cv::Point2f(p.x(), p.y());
+}
+
+std::vector<cv::Point2f> ExposurePatch::blur_path(const CameraData &data, CamBase &camera, const cv::Point2f &point, double time,
+                                                  double duration) {
+  std::vector<cv::Point2f> path;
+  const cv::Point2f mid = rotate_pixel(data, camera, point, time, time); // same float round trip as the samples
+  for (int k = -4; k <= 4; ++k)
+    path.push_back(rotate_pixel(data, camera, point, time, time + duration * k / 8.0) - mid);
+  return path;
+}
+
+cv::Mat1f ExposurePatch::blur_kernel(const std::vector<cv::Point2f> &path) {
+  float reach = 0;
+  for (const auto &d : path)
+    reach = std::max(reach, std::max(std::abs(d.x), std::abs(d.y)));
+  const int h = static_cast<int>(std::ceil(reach)) + 1, n = 200;
+  cv::Mat1f kernel = cv::Mat1f::zeros(2 * h + 1, 2 * h + 1);
+  for (int i = 0; i < n; ++i) {
+    const float s = i * (path.size() - 1.0f) / n;
+    const int k = static_cast<int>(s);
+    const cv::Point2f d = path[k] + (s - k) * (path[k + 1] - path[k]);
+    const float x = h - d.x, y = h - d.y;
+    const int ix = static_cast<int>(x), iy = static_cast<int>(y);
+    const float fx = x - ix, fy = y - iy;
+    kernel(iy, ix) += (1 - fx) * (1 - fy) / n;
+    kernel(iy, ix + 1) += fx * (1 - fy) / n;
+    kernel(iy + 1, ix) += (1 - fx) * fy / n;
+    kernel(iy + 1, ix + 1) += fx * fy / n;
+  }
+  return kernel;
+}
+
 bool ExposurePatch::make_reference(const cv::Mat1f &image, cv::Point2f point, double time, Reference &reference) {
   const int half = (kReferenceSize - 1) / 2;
   if (point.x < half + 1 || point.y < half + 1 || point.x >= image.cols - half - 1 ||
