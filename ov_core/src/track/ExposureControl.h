@@ -13,10 +13,11 @@ namespace ov_core {
 class ExposureControl {
 public:
   // Gyro: KLT starts at the gyro-predicted pixel. Cross: Gyro + blur-to-blur matching. Both keep the configured R.
-  enum class Mode { Full, Baseline, Isotropic, Gyro, Cross };
+  // GyroIso: Gyro with the scalar R rule of Isotropic.
+  enum class Mode { Full, Baseline, Isotropic, Gyro, Cross, GyroIso };
 
   static const char *name(Mode mode) {
-    return mode == Mode::Baseline ? "baseline" : mode == Mode::Isotropic ? "isotropic" : mode == Mode::Gyro ? "gyro" : mode == Mode::Cross ? "cross" : "full";
+    return mode == Mode::Baseline ? "baseline" : mode == Mode::Isotropic ? "isotropic" : mode == Mode::Gyro ? "gyro" : mode == Mode::Cross ? "cross" : mode == Mode::GyroIso ? "gyroiso" : "full";
   }
 
   static Mode mode() {
@@ -29,7 +30,8 @@ public:
       else if (text == "isotropic") result = Mode::Isotropic;
       else if (text == "gyro") result = Mode::Gyro;
       else if (text == "cross") result = Mode::Cross;
-      else throw std::invalid_argument("OV_EXPOSURE_CONTROL must be full, baseline, isotropic, gyro or cross");
+      else if (text == "gyroiso") result = Mode::GyroIso;
+      else throw std::invalid_argument("OV_EXPOSURE_CONTROL must be full, baseline, isotropic, gyro, cross or gyroiso");
       std::cerr << "[EXPOSURE CONTROL] mode=" << name(result)
                 << "; patch fitting=" << (result == Mode::Full ? "enabled" : "disabled") << '\n';
       return result;
