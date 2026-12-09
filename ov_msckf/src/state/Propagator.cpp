@@ -460,8 +460,8 @@ void Propagator::predict_and_compute(std::shared_ptr<State> state, const ov_core
   // Note that we need to convert our continuous time noises to discrete
   // Equations (129) amd (130) of Trawny tech report
   Eigen::Matrix<double, 12, 12> Qc = Eigen::Matrix<double, 12, 12>::Zero();
-  Qc.block(0, 0, 3, 3) = std::pow(_noises.sigma_w, 2) / dt * Eigen::Matrix3d::Identity();
-  Qc.block(3, 3, 3, 3) = std::pow(_noises.sigma_a, 2) / dt * Eigen::Matrix3d::Identity();
+  Qc.block(0, 0, 3, 3) = state->_imu_noise_scale * std::pow(_noises.sigma_w, 2) / dt * Eigen::Matrix3d::Identity();
+  Qc.block(3, 3, 3, 3) = state->_imu_noise_scale * std::pow(_noises.sigma_a, 2) / dt * Eigen::Matrix3d::Identity();
   Qc.block(6, 6, 3, 3) = std::pow(_noises.sigma_wb, 2) / dt * Eigen::Matrix3d::Identity();
   Qc.block(9, 9, 3, 3) = std::pow(_noises.sigma_ab, 2) / dt * Eigen::Matrix3d::Identity();
 

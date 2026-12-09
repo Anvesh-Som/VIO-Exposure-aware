@@ -181,11 +181,12 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     num(P.rows()), put(P);
   }
 
-  // OV_BLAME="nu,evidence": no chi2 gate. Student-t noise (nu) per track and, if evidence = 1, a pose prior scale found by evidence maximisation.
-  static const Eigen::Vector2d blame = [] {
-    Eigen::Vector2d v(0, 0);
+  // OV_BLAME="nu,evidence,q": no chi2 gate. Student-t noise (nu) per track. evidence = 1: pose prior scale found by evidence maximisation (unstable).
+  // evidence = 2: the IMU white noise scale follows the innovations, starting at q and never below it; evidence = 0: it is q (default 1).
+  static const Eigen::Vector3d blame = [] {
+    Eigen::Vector3d v(0, 0, 1);
     if (const char *text = std::getenv("OV_BLAME"))
-      std::sscanf(text, "%lf,%lf", &v(0), &v(1));
+      std::sscanf(text, "%lf,%lf,%lf", &v(0), &v(1), &v(2));
     return v;
   }();
   std::vector<std::pair<int, int>> track_rows; // first row, rows
@@ -369,7 +370,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     const Eigen::MatrixXd G = Hx_big * eig.eigenvectors() * eig.eigenvalues().cwiseMax(0).cwiseSqrt().asDiagonal();
     const int n = G.cols();
     Eigen::VectorXd w = Eigen::VectorXd::Ones(ct_meas);
-    double lambda = 1;
+    double lambda = 1, y2 = 0, dof = 0;
     for (int it = 0; it < 10; ++it) {
       const Eigen::MatrixXd A = G.transpose() * w.asDiagonal() * G + Eigen::MatrixXd::Identity(n, n) / lambda;
       const Eigen::MatrixXd C = A.llt().solve(Eigen::MatrixXd::Identity(n, n));
@@ -380,13 +381,16 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
         const double expected = e.segment(t.first, t.second).squaredNorm() + (Gj * C).cwiseProduct(Gj).sum();
         w.segment(t.first, t.second).setConstant((blame(0) + t.second) / (blame(0) + expected));
       }
-      if (blame(1) > 0)
+      y2 = y.squaredNorm(), dof = n - C.trace();
+      if (blame(1) == 1)
         lambda = std::max(1.0, y.squaredNorm() / (n - C.trace() / lambda));
     }
     Hx_big = w.cwiseSqrt().asDiagonal() * Hx_big;
     res_big = w.cwiseSqrt().asDiagonal() * res_big;
     StateHelper::scale_covariance(state, lambda);
-    PRINT_INFO("[BLAME]: %.6f tracks %zu lambda %.2f mean weight %.2f\n", state->_timestamp, track_rows.size(), lambda, w.mean());
+    state->_imu_noise_scale = blame(1) == 2 ? std::max(blame(2), std::max(blame(2), state->_imu_noise_scale) * (blame(0) + y2) / (blame(0) + dof)) : blame(2);
+    PRINT_INFO("[BLAME]: %.6f tracks %zu lambda %.2f mean weight %.2f q %.2f y2 %.2f dof %.2f\n", state->_timestamp, track_rows.size(), lambda, w.mean(),
+               state->_imu_noise_scale, y2, dof);
   }
 
   // 5. Perform measurement compression
