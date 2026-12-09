@@ -1,0 +1,36 @@
+3d-trans
+  native: base/soft/ours/iso median [0.601 0.567 0.567 0.602] mean [0.604 0.568 0.568 0.605] ours<base 8 ours<soft 7 >1m [0 0 0 0]
+  10: base/soft/ours/iso median [0.573 0.556 0.556 0.593] mean [0.582 0.558 0.558 0.599] ours<base 8 ours<soft 4 >1m [0 0 0 0]
+  20: base/soft/ours/iso median [0.581 0.559 0.559 0.602] mean [0.587 0.558 0.558 0.605] ours<base 8 ours<soft 4 >1m [0 0 0 0]
+  30: base/soft/ours/iso median [0.589 0.55  0.55  0.6  ] mean [0.59  0.549 0.55  0.6  ] ours<base 8 ours<soft 4 >1m [0 0 0 0]
+  40: base/soft/ours/iso median [0.657 0.637 0.638 0.624] mean [0.646 0.631 0.631 0.62 ] ours<base 5 ours<soft 5 >1m [0 0 0 0]
+6dof
+  native: base/soft/ours/iso median [0.446 0.415 0.415 0.45 ] mean [0.442 0.414 0.414 0.448] ours<base 8 ours<soft 1 >1m [0 0 0 0]
+  10: base/soft/ours/iso median [0.434 0.42  0.42  0.461] mean [0.436 0.428 0.427 0.457] ours<base 6 ours<soft 5 >1m [0 0 0 0]
+  20: base/soft/ours/iso median [0.48  0.433 0.438 0.522] mean [0.493 0.43  0.435 0.525] ours<base 8 ours<soft 0 >1m [0 0 0 0]
+  30: base/soft/ours/iso median [0.466 0.403 0.41  0.609] mean [0.475 0.407 0.415 0.603] ours<base 8 ours<soft 1 >1m [0 0 0 0]
+  40: base/soft/ours/iso median [0.551 0.48  0.485 0.647] mean [0.551 0.487 0.488 0.645] ours<base 6 ours<soft 4 >1m [0 0 0 0]
+desk
+  native: base/soft/ours/iso median [0.994 0.801 0.804 1.26 ] mean [1.04  0.795 0.798 1.265] ours<base 8 ours<soft 0 >1m [0 0 0 0]
+  10: base/soft/ours/iso median [0.967 0.842 0.842 1.428] mean [1.006 0.877 0.876 1.459] ours<base 8 ours<soft 6 >1m [0 0 0 0]
+  20: base/soft/ours/iso median [1.207 0.88  0.893 1.865] mean [1.276 0.892 0.915 1.836] ours<base 8 ours<soft 0 >1m [0 0 0 0]
+  30: base/soft/ours/iso median [1.633 1.228 1.25  2.163] mean [1.635 1.226 1.252 2.123] ours<base 8 ours<soft 0 >1m [0 0 0 0]
+  40: base/soft/ours/iso median [1.954 1.518 1.581 2.465] mean [1.842 1.464 1.528 2.511] ours<base 8 ours<soft 1 >1m [0 0 0 0]
+desk2
+  native: base/soft/ours/iso median [0.453 0.37  0.369 0.478] mean [0.49  0.42  0.42  0.524] ours<base 8 ours<soft 4 >1m [0 0 0 0]
+  10: base/soft/ours/iso median [0.539 0.421 0.419 0.699] mean [0.53  0.542 0.54  0.684] ours<base 7 ours<soft 6 >1m [0 0 0 0]
+  20: base/soft/ours/iso median [0.607 0.517 0.512 0.85 ] mean [0.732 0.661 0.649 0.909] ours<base 6 ours<soft 4 >1m [0 0 0 0]
+  30: base/soft/ours/iso median [0.774 0.707 0.671 0.919] mean [0.746 0.735 0.7   0.916] ours<base 6 ours<soft 8 >1m [0 0 0 0]
+  40: base/soft/ours/iso median [0.991 1.014 0.948 1.288] mean [1.068 1.032 0.994 1.317] ours<base 7 ours<soft 6 >1m [0 0 0 0]
+shake
+  native: base/soft/ours/iso median [2.682 2.475 2.505 3.759] mean [2.805 2.637 2.633 3.856] ours<base 7 ours<soft 4 >1m [0 0 0 0]
+  10: base/soft/ours/iso median [6.189 4.787 4.858 5.153] mean [6.166 4.742 4.774 5.41 ] ours<base 8 ours<soft 4 >1m [0 0 0 0]
+  20: base/soft/ours/iso median [13.281  8.818  7.936 11.066] mean [12.234  8.933  7.708 11.774] ours<base 6 ours<soft 8 >1m [0 0 0 0]
+  30: base/soft/ours/iso median [1287.743   42.829   37.647   82.493] mean [1654.357  257.577   45.527  487.467] ours<base 8 ours<soft 3 >1m [7 1 0 1]
+Traceback (most recent call last):
+  File "/fs/gamma-projects/FFD3D/Junhui/vio_slides/blur_eval.py", line 8, in <module>
+    E,n=score('mocap-'+s,F);print(f'  {e}: base/soft/ours/iso median',np.median(E,0).round(3),'mean',E.mean(0).round(3),'ours<base',(E[:,2]<E[:,0]).sum(),'ours<soft',(E[:,2]<E[:,1]).sum(),'>1m',(E>100).sum(0),flush=True)
+  File "/fs/gamma-projects/FFD3D/Junhui/vio_exposure_20261208/research/blur.py", line 11, in score
+    t = t[(t > g[0, 0] + .01) & (t < g[-1, 0] - .01)]; i = np.searchsorted(g[:, 0], t); t = t[g[i, 0] - g[i - 1, 0] <= .05]; y = np.column_stack([np.interp(t, g[:, 0], g[:, j]) for j in (1, 2, 3)]); y -= y.mean(0); e = []
+TypeError: '<' not supported between instances of 'float' and 'NoneType'
+(40 ms: some mocap-shake runs do not initialise, so score() stops here; this case is not shown in the slides.)

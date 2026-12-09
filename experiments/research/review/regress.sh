@@ -1,0 +1,3 @@
+W=/fs/gamma-projects/FFD3D/Junhui/vio_exposure_20261208; cd $W/research/review; mkdir -p reg
+for s in mocap-shake mocap-6dof mocap-desk; do for m in baseline isotropic full; do for b in base v2; do echo $s $m $b; done; done; done | xargs -P 16 -L 1 bash -c 'OV_EXPOSURE_CONTROL=$1 '$W'/build/$2/run_offline_msckf '$W'/data/converted/$0 '$W'/data/raw/$0 reg/$0_$1_$2.txt > reg/$0_$1_$2.log 2>&1'
+for s in mocap-shake mocap-6dof mocap-desk; do for m in baseline isotropic full; do cmp reg/${s}_${m}_base.txt reg/${s}_${m}_v2.txt && echo "$s $m identical $(wc -l < reg/${s}_${m}_v2.txt) lines"; done; done
