@@ -140,6 +140,9 @@ public:
   /// Current timestamp (should be the last update time in camera clock frame!)
   double _timestamp = -1;
 
+  /// Scale of the IMU white noise variance in the next propagation (OV_BLAME, see UpdaterMSCKF)
+  double _imu_noise_scale = 1;
+
   /// Struct containing filter options
   StateOptions _options;
 

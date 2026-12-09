@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
       cam.timestamp = t;
       cam.sensor_ids.push_back(0);
       cam.images.push_back(cv::imread(raw + "/left_images" + name, cv::IMREAD_GRAYSCALE));
-      cam.masks.push_back(cv::Mat::zeros(cam.images[0].size(), CV_8UC1));
+      cam.masks.push_back(params.use_mask ? params.masks.at(0) : cv::Mat::zeros(cam.images[0].size(), CV_8UC1));
       if (params.use_stereo) { // same index, time and exposure as the left image
         cam.sensor_ids.push_back(1);
         cam.images.push_back(cv::imread(raw + "/right_images" + name, cv::IMREAD_GRAYSCALE));
