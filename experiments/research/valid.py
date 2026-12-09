@@ -1,0 +1,22 @@
+"""validation on bike-easy and slide: same scoring as robust.py"""
+import sys, warnings, numpy as np; warnings.filterwarnings('ignore')
+W = '/fs/gamma-projects/FFD3D/Junhui/vio_exposure_20261208'
+V = {'baseline': 'valid/v13-baseline', 'isotropic': 'valid/v13-isotropic', 'gate': 'valid/v13-isotropic^gate', 't const .6': 'valid/v13-baseline~4,0+0.6,0', 't exposure': 'valid/v13-baseline~4,0+0.6,0.065'}
+f = lambda x: 'no init' if not np.isfinite(x) else f'{x:.3f}' if x < 2 else f'{x:.2f}' if x < 10 else f'{x:.1f}' if x < 100 else f'{x:.0f}'
+print('| sequence | ' + ' | '.join(V) + ' |'); print('|---' * (len(V) + 1) + '|')
+for s, end in [('bike-easy', 1e9), ('slide', 1e9)]:
+    g = np.loadtxt(f'{W}/data/converted/{s}/groundtruth_imu.tum'); E, N = [], []
+    for k in range(22, 44, 3):
+        R = [np.loadtxt(f'{W}/runs/{v}-{s}-{k}.txt', ndmin=2) for v in V.values()]; t = R[0][:, 0]
+        for r in R:
+            if len(r) > 50: t = np.intersect1d(t, r[:, 0])   # runs that never initialised score inf
+        n0 = len(R[0]); t = t[(t > g[0, 0] + .01) & (t < min(end, g[-1, 0] - .01))]; i = np.searchsorted(g[:, 0], t); t = t[g[i, 0] - g[i - 1, 0] <= .05]
+        y = np.column_stack([np.interp(t, g[:, 0], g[:, j]) for j in (1, 2, 3)]); y -= y.mean(0); e = []
+        for r in R:
+            if len(r) <= 50: e.append(np.inf); continue
+            x = r[np.isin(r[:, 0], t), 5:8]; x = x - x.mean(0); A, _, B = np.linalg.svd(x.T @ y); e.append(100 * np.sqrt(((x @ A @ np.diag([1, 1, np.linalg.det(A @ B)]) @ B - y) ** 2).sum(1).mean()))
+        E.append(e); N.append((len(t), min(len(r) for r in R) / n0))
+    E = np.array(E); F = ~np.isfinite(E); name = s + (' t<21' if end < 99 else '')
+    print(f'| {name} | ' + ' | '.join(f'{f(E[:, j].mean())} ({f(E[:, j].std())})' + (f' {(E[:, j] < E[:, 0]).sum()}/8' if j else '') for j in range(len(V))) + ' |')
+    print(f'<!-- {name} medians', dict(zip(V, [f(x) for x in np.median(E, 0)])), 'poses', min(N)[0], 'shortest run / mono', round(min(n[1] for n in N), 2), '-->')
+    print('\n'.join(f'<!-- {v}: ' + ' '.join(f(x) for x in E[:, j]) + ' -->' for j, v in enumerate(V)))
