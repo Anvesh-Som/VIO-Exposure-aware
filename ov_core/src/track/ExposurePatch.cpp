@@ -43,8 +43,7 @@ struct Motion {
   std::array<Eigen::Matrix3d, kSamples> ref_to_sample;
 };
 
-// Cache calibration once per fit. CamBase's scalar interfaces create OpenCV
-// matrices and copy dynamic Eigen calibration vectors for each pixel.
+// Cache calibration to avoid per-pixel OpenCV allocations and parameter copies.
 struct PatchCamera {
   CamBase &base;
   bool equidistant;
@@ -76,7 +75,7 @@ bool project(const PatchCamera &camera, const Eigen::Vector3d &r, Eigen::Vector2
     return project(camera.base, r, p);
   if (r.z() <= 1e-6 || !r.allFinite())
     return false;
-  // Preserve the float normalized coordinates used by CamBase::distort_d.
+  // Match the floating-point precision used by CamBase::distort_d.
   const float x = static_cast<float>(r.x() / r.z()), y = static_cast<float>(r.y() / r.z());
   const double radius = std::sqrt(x * x + y * y);
   const double theta = std::atan(radius), theta2 = theta * theta;
@@ -118,8 +117,8 @@ bool model(const cv::Mat1f &image, const PatchCamera &camera, const ExposurePatc
         if (!project(camera, ref_to_t.transpose() * rays[index], src))
           return false;
         double intensity;
-        // The KLT midpoint supplies the inter-frame translation. The rotation
-        // supplies the within-exposure deformation of the reference texture.
+        // Center the patch at the KLT estimate and use rotation to model
+        // the reference texture during the current exposure.
         if (!bilinear(ref.pixels, (kReferenceSize - 1) * 0.5 + src.x() - center_ref.x(),
                       (kReferenceSize - 1) * 0.5 + src.y() - center_ref.y(), intensity))
           return false;
@@ -128,8 +127,7 @@ bool model(const cv::Mat1f &image, const PatchCamera &camera, const ExposurePatc
       predicted(index) = accum / kSamples;
     }
   }
-  // Marginalize a per-patch affine brightness change; fit is still evaluated
-  // on the raw (non histogram-equalized) image.
+  // Fit gain and offset on the raw image to account for brightness changes.
   const double mean_p = predicted.mean(), mean_o = observed.mean();
   const Eigen::VectorXd centered_p = predicted.array() - mean_p;
   const double var_p = centered_p.squaredNorm();
@@ -272,7 +270,7 @@ bool ExposurePatch::refine(const cv::Mat1f &image, CamBase &camera, const Camera
       break;
   }
   if (debug) debug->evaluated_point = estimate;
-  // Re-evaluate the curvature at the accepted position, not an earlier iterate.
+  // Compute the covariance from the curvature at the accepted position.
   if (!model(image, patch_camera, reference, motion, estimate, residual, cost,
              debug ? &debug->predicted_after : nullptr, debug ? &debug->observed_after : nullptr) ||
       cost / residual.size() > 400.0)
@@ -301,7 +299,7 @@ bool ExposurePatch::refine(const cv::Mat1f &image, CamBase &camera, const Camera
   if (eig.info() != Eigen::Success || !eig.eigenvalues().allFinite() || eig.eigenvalues().maxCoeff() > 25.0)
     return fail("invalid_or_large_covariance");
   if (debug) debug->reason = "success";
-  // Keep a conservative pixel floor until empirical covariance calibration.
+  // Floor each covariance eigenvalue at one pixel squared.
   covariance = eig.eigenvectors() * eig.eigenvalues().cwiseMax(1.0).asDiagonal() * eig.eigenvectors().transpose();
   point = estimate;
   return true;

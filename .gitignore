@@ -83,3 +83,11 @@ qtcreator-*
 
 # Catkin custom files
 CATKIN_IGNORE
+
+# Local datasets and estimator outputs
+/datasets/
+/results/
+/runs/
+/state_*.txt
+/timing_*.csv
+/*.log

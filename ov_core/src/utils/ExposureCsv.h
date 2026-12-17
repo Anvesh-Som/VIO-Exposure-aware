@@ -9,7 +9,7 @@
 #include <string>
 
 namespace ov_core {
-/// Timestamp and duration are integer nanoseconds. Do not pass floating point seconds.
+/// Exposure lookup keyed by integer nanosecond timestamps and durations.
 inline std::map<int64_t, double> load_exposure_csv(const std::string &path) {
   std::ifstream file(path);
   if (!file)

@@ -169,8 +169,8 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
   // We need a valid parser
   assert(parser != nullptr);
 
-  // Image messages do not carry exposure duration. The CSV keeps the exact
-  // integer nanosecond header stamps across ROS1 -> ROS2 bag conversion.
+  // Associate exposure durations with exact image-header timestamps.
+  // Standard ROS image messages do not include exposure metadata.
   if (!_node->has_parameter("exposure_csv"))
     _node->declare_parameter<std::string>("exposure_csv", "");
   const std::string exposure_csv = _node->get_parameter("exposure_csv").as_string();
@@ -478,7 +478,7 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
   }
   if (thread_update_running.exchange(true))
     return;
-  // Capture the timestamp by value: camera processing outlives this callback.
+  // Camera processing can outlive the callback, so capture its timestamp by value.
   std::thread([this, timestamp = message.timestamp] {
     process_camera_queue(timestamp);
     thread_update_running = false;
@@ -576,8 +576,8 @@ void ROS2Visualizer::callback_monocular(const sensor_msgs::msg::Image::SharedPtr
     camera_queue.push_back(message);
     std::sort(camera_queue.begin(), camera_queue.end());
   }
-  // A late-arriving image may already be covered by the buffered IMU. Drain
-  // here too, so the final image does not depend on a later callback arriving.
+  // Process images already covered by the IMU buffer when the camera
+  // callback runs, including the final image in a recording.
   if (!_app->get_params().use_multi_threading_subs && latest_imu_timestamp.load() >= 0.0)
     process_camera_queue(latest_imu_timestamp.load());
 }

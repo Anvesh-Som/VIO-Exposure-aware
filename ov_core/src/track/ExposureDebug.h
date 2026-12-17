@@ -1,4 +1,4 @@
-// Optional, bounded diagnostic output for the exposure MVP. GPL-3.0-or-later.
+// Optional observation logging with bounded image snapshots. GPL-3.0-or-later.
 #ifndef OV_CORE_EXPOSURE_DEBUG_H
 #define OV_CORE_EXPOSURE_DEBUG_H
 
@@ -59,8 +59,8 @@ public:
 
     if (control_category) category = std::string("control_") + control_category;
     std::string snapshot;
-    // First feature in each category, in every Nth frame. No manual aesthetic
-    // selection. CSV still records ALL surviving KLT observations.
+    // Sample the first feature per category on every Nth frame.
+    // The CSV includes all surviving KLT observations.
     if (selected_frame && blur >= 0.75 && snapshots < maximum && !categories.count(category)) {
       categories.insert(category);
       std::ostringstream name;

@@ -1,4 +1,4 @@
-// First controlled experiment for the exposure MVP. GPL-3.0-or-later.
+// Exposure processing modes and scalar observation noise. GPL-3.0-or-later.
 #ifndef OV_CORE_EXPOSURE_CONTROL_H
 #define OV_CORE_EXPOSURE_CONTROL_H
 #include <Eigen/Core>
@@ -33,8 +33,8 @@ public:
     return selected;
   }
 
-  // This is the EXISTING fallback rule, not a newly calibrated noise model.
-  // Zero is the feature database sentinel for the configured baseline R.
+  // Variance is clipped to [4, 25] pixels squared for predicted smear >= 0.75 px.
+  // A zero matrix selects the updater's configured observation noise.
   static Eigen::Matrix2d fallback_covariance(Mode mode, double blur) {
     if (mode == Mode::Baseline || !(blur >= 0.75)) return Eigen::Matrix2d::Zero();
     const double variance = std::min(25.0, std::max(4.0, 0.25 * blur * blur));

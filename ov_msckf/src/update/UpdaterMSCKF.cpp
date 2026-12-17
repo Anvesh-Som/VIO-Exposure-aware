@@ -203,9 +203,8 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     // Get the Jacobian for this feature
     UpdaterHelper::get_feature_jacobian_full(state, feat, H_f, H_x, res, Hx_order);
 
-    // Each pair of rows describes one raw pixel observation. Whiten BEFORE
-    // eliminating the landmark: the existing nullspace/compression routines
-    // assume isotropic noise and do not carry a general covariance matrix.
+    // Whiten each pixel observation before eliminating the landmark.
+    // Nullspace projection and compression then operate with unit noise.
     auto &debug_writer = ExposureDebug::instance();
     std::vector<ExposureDebug::UpdateObservation> debug_observations;
     int row = 0;
@@ -317,7 +316,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   }
   rT4 = boost::posix_time::microsec_clock::local_time();
 
-  // Whitening makes the noise identity even after orthogonal compression.
+  // Orthogonal measurement compression preserves the whitened unit noise.
   Eigen::MatrixXd R_big = Eigen::MatrixXd::Identity(res_big.rows(), res_big.rows());
 
   // 6. With all good features update the state

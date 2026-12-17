@@ -90,7 +90,7 @@ def pose_matrix(values):
 
 
 def quaternion_xyzw(R):
-    # OpenCV's Rodrigues avoids a new scipy dependency and the trace=-1 singularity.
+    # Rodrigues handles rotations near pi without a trace-based singularity.
     rvec, _ = cv2.Rodrigues(R)
     angle = float(np.linalg.norm(rvec))
     if angle < 1e-12:
@@ -127,8 +127,7 @@ def prepare_config(output, calibration, image_shape, camera_imu_offset):
            "distortion_coeffs": [float(c[k]) for k in ("k1", "k2", "k3", "k4")],
            "resolution": [width, height], "rostopic": "/cam0/image_raw",
            "timeshift_cam_imu": camera_imu_offset}
-    # The released imu_data.txt is already calibrated. Do not apply the JSON's
-    # scale/misalignment/bias coefficients a second time.
+    # Released IMU samples are calibrated; use identity residual intrinsics.
     identity = np.eye(3).tolist()
     imu = {"T_i_b": np.eye(4).tolist(), "rostopic": "/imu0", "model": "kalibr",
            "time_offset": 0., "update_rate": float(calibration["imu_update_rate"]),
@@ -143,7 +142,7 @@ def prepare_config(output, calibration, image_shape, camera_imu_offset):
     write_yaml(config_dir / "kalibr_imucam_chain.yaml", {"cam0": cam})
     write_yaml(config_dir / "kalibr_imu_chain.yaml", {"imu0": imu})
     text = (HERE / "estimator_template.yaml").read_text()
-    # Keep required OpenVINS options from the pinned upstream template.
+    # Retain upstream options and override the monocular dataset settings.
     opts = yaml.safe_load(text.split("\n", 1)[1])
     opts.update(use_stereo=False, max_cameras=1, max_slam=0, use_aruco=False, use_mask=False,
                 calib_cam_extrinsics=False, calib_cam_intrinsics=False, calib_cam_timeoffset=False,
@@ -266,7 +265,7 @@ def convert(args):
         except ImportError as exc:
             raise RuntimeError("Source Galactic inside Docker and run /usr/bin/python3; "
                                "rosbag2_py is required to create the bag. No output was written.") from exc
-    # Do input validation before opening any bag or creating output.
+    # Create outputs only after input validation succeeds.
     output.mkdir(parents=True)
     prepare_config(output, calibration, first_image.shape, args.camera_imu_offset)
     with (output / "exposure.csv").open("w", newline="") as stream:

@@ -19,8 +19,8 @@ public:
     double time = 0.0;
   };
 
-  // Optional diagnostics only. These are pixel measurement covariances, not
-  // the filter's pose/state covariance. Empty images mean no valid model.
+  // Optional fit statistics in pixel coordinates. Empty images indicate
+  // that rendering did not produce valid patch samples.
   struct Diagnostics {
     const char *reason = "not_attempted";
     int iterations = 0;

@@ -67,7 +67,7 @@ ament_export_libraries(ov_core_lib)
 # Make binary files!
 ##################################################
 
-# TODO: UPGRADE THIS TO ROS2 AS ANOTHER FILE!!
+# Port the tracking test callbacks to ROS 2 before enabling this target.
 #if (catkin_FOUND AND ENABLE_ROS)
 #    add_executable(test_tracking src/test_tracking.cpp)
 #    target_link_libraries(test_tracking ov_core_lib ${thirdparty_libraries})

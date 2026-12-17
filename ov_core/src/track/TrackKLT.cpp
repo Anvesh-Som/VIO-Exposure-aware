@@ -154,8 +154,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   auto pts_left_old = pts_last[cam_id];
   auto ids_left_old = ids_last[cam_id];
   perform_detection_monocular(img_pyramid_last[cam_id], img_mask_last[cam_id], pts_left_old, ids_left_old);
-  // Detection may have added points in the previous image. Give them a sharp
-  // template before tracking them into this frame.
+  // Store low-blur references for newly detected points in the previous image.
   if (patch_processing && !raw_image.empty() && !raw_last[cam_id].empty() && last_timestamp.count(cam_id)) {
     for (size_t i = 0; i < pts_left_old.size(); ++i) {
       if (references.count(ids_left_old[i]))
@@ -235,8 +234,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
       if (covariance(0, 0) > 0.0) ++control_weighted;
       if (patch_processing && blur >= 0.75 && references.count(good_ids_left[i]) && !references.at(good_ids_left[i]).pixels.empty()) {
         ++exposure_candidates;
-        // On fit failure, retain KLT's location with conservatively inflated
-        // noise. A poor patch match must never become a confident observation.
+        // A rejected fit retains the KLT coordinate and fallback covariance.
         debug_attempted = true;
         debug_success = ExposurePatch::refine(raw_image, *camera_calib.at(cam_id), message, references.at(good_ids_left[i]),
                                   good_left[i].pt, covariance, debug_enabled ? &debug : nullptr);
@@ -268,7 +266,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     PRINT_DEBUG("[CONTROL FRAME]: mode=%s t=%.9f observations=%zu weighted=%zu refined=0\n",
                 ExposureControl::name(control_mode), message.timestamp, good_left.size(), control_weighted);
 
-  // Ref/ID lifetime must follow the track lifetime, including failed RANSAC.
+  // Remove references when their tracks are lost or rejected by RANSAC.
   std::unordered_map<size_t, ExposurePatch::Reference> surviving;
   for (const size_t id : good_ids_left) {
     auto it = references.find(id);
